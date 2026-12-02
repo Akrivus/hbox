@@ -28,7 +28,7 @@ public sealed class ImageAttachment
 public static class ImageAttachmentContext
 {
     public const int MaxImages = 4;
-    public const int MaxImageBytes = 2 * 1024 * 1024;
+    public const int MaxImageBytes = 20 * 1000 * 1000;
     public const int MaxAnalysisChars = 6000;
 
     public static string Describe(IEnumerable<ImageAttachment> images)

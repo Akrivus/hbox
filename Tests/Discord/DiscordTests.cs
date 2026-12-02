@@ -84,6 +84,7 @@ static class Tests
         await IdeaUploads();
         await SubmissionsIntake();
         await CommandSubmissionPolicy();
+        await RecapTests.Run();
         Console.WriteLine($"{checks} Discord regression checks passed.");
     }
 
@@ -154,9 +155,11 @@ static class Tests
         var badMime = IdeaCommand(1); badMime["data"]["resolved"]["attachments"]["asset-0"]["content_type"] = "application/pdf";
         await Dispatch(bot, "INTERACTION_CREATE", badMime);
         Check(bot.Downloads == 0 && ServerSource.Submissions.Count == 0 && bot.Requests.Last().Body["data"].Value<string>("content").Contains("PNG or JPEG"), "non-image uploads rejected before download");
+        var atLimit = IdeaCommand(1); atLimit["data"]["resolved"]["attachments"]["asset-0"]["size"] = 20 * 1000 * 1000;
+        Check(DiscordIdeaSubmission.FromInteraction(atLimit, "Camera photo").Images.Count == 1, "20 MB command upload accepted at the size boundary");
         var big = IdeaCommand(1); big["data"]["resolved"]["attachments"]["asset-0"]["size"] = ImageAttachmentContext.MaxImageBytes + 1;
         await Dispatch(bot, "INTERACTION_CREATE", big);
-        Check(bot.Downloads == 0 && bot.Requests.Last().Body["data"].Value<string>("content").Contains("2 MiB"), "declared oversized upload rejected");
+        Check(bot.Downloads == 0 && bot.Requests.Last().Body["data"].Value<string>("content").Contains("20 MB"), "declared oversized upload rejected");
         var missing = IdeaCommand(1); ((JObject)missing["data"]["resolved"]["attachments"]).Remove("asset-0");
         await Dispatch(bot, "INTERACTION_CREATE", missing);
         Check(bot.Downloads == 0 && bot.Requests.Last().Body["data"].Value<string>("content").Contains("attach it again"), "missing resolved upload rejected");

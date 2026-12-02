@@ -46,6 +46,10 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     private string applicationId;
     private string[] slashCommandGuildIds = Array.Empty<string>();
     private bool enableIdeaCommand = true;
+    private string recapSourceChannelId;
+    private int recapCooldownSeconds = 300;
+    private DiscordRecapService recapService;
+    private static readonly SemaphoreSlim recapGate = new SemaphoreSlim(1, 1);
     private Dictionary<string, DiscordSubmissionChannelConfigs> submissionChannels = new Dictionary<string, DiscordSubmissionChannelConfigs>();
     private static readonly HashSet<DiscordBotService> knownBots = new HashSet<DiscordBotService>();
     private static Dictionary<string, DiscordSubmissionChannelConfigs> allSubmissionChannels = new Dictionary<string, DiscordSubmissionChannelConfigs>();
@@ -93,6 +97,9 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
             .Distinct(StringComparer.Ordinal)
             .ToArray() ?? Array.Empty<string>();
         enableIdeaCommand = config?.EnableIdeaCommand ?? true;
+        recapSourceChannelId = config?.RecapSourceChannelId;
+        recapCooldownSeconds = Math.Max(0, config?.RecapCooldownSeconds ?? 300);
+        recapService = new DiscordRecapService(Path.Combine(Application.persistentDataPath, "discord-recaps"));
         participation.Configure(config);
         reactionVotes = reactionVotes ?? new DiscordReactionVotes(
             Path.Combine(Application.persistentDataPath, "hbox-discord-votes.json"), message => Debug.LogWarning(message));
@@ -396,7 +403,7 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     }
 
     private int GatewayIntents => IntentGuilds | IntentGuildMessageReactions |
-        (allSubmissionChannels.Count == 0 ? 0 : IntentGuildMessages | IntentMessageContent);
+        (allSubmissionChannels.Count == 0 && string.IsNullOrWhiteSpace(recapSourceChannelId) ? 0 : IntentGuildMessages | IntentMessageContent);
 
     protected virtual Task PrepareSubmissionImagesAsync(WebSourceDocument source) => ImageAttachmentService.PrepareAsync(source.images, null);
 
@@ -597,6 +604,11 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     private async Task HandleApplicationCommandAsync(JToken payload)
     {
         var commandName = payload?["data"]?["name"]?.Value<string>();
+        if (string.Equals(commandName, "recap", StringComparison.OrdinalIgnoreCase))
+        {
+            await HandleRecapCommandAsync(payload);
+            return;
+        }
         if (string.Equals(commandName, "idea", StringComparison.OrdinalIgnoreCase))
         {
             await HandleIdeaCommandAsync(payload);
@@ -608,6 +620,105 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
             content = $"Unknown command `{commandName}`.",
             flags = 64
         });
+    }
+
+    private async Task HandleRecapCommandAsync(JToken payload)
+    {
+        var sourceChannel = recapSourceChannelId;
+        var user = payload["member"]?["user"]?.Value<string>("id") ?? payload["user"]?.Value<string>("id");
+        var guild = payload.Value<string>("guild_id");
+        if (string.IsNullOrWhiteSpace(sourceChannel) ||
+            string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(guild))
+        {
+            await RespondToInteractionAsync(payload, ChannelMessageWithSourceResponseType, new
+            {
+                content = "Use `/recap` in the server containing the configured polbots stream. The bulletin will be visible only to you.", flags = 64
+            });
+            return;
+        }
+        // Ack before history retrieval or model work; privacy is set on the initial response.
+        await RespondToInteractionAsync(payload, DeferredChannelMessageWithSourceResponseType, new { flags = 64 });
+        var gateHeld = false;
+        try
+        {
+            // Discord timestamps/snowflakes use milliseconds; use the same boundary for the next window.
+            var requestedAt = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            var key = $"{guild}-{sourceChannel}-{user}";
+            var previous = recapService.Load(key);
+            var option = GetStringOption(payload, "since");
+            var since = DiscordRecapService.ResolveSince(option, requestedAt, previous);
+            // Cached replies need no generation slot, including while another user's recap is running.
+            if (recapService.TryGetCooldownRecap(key, requestedAt, out var cached))
+            {
+                await RespondRecapResultAsync(payload, cached);
+                return;
+            }
+            if (!await recapGate.WaitAsync(0))
+            {
+                await RespondRecapResultAsync(payload, "A recap is already being prepared. Please try again shortly.");
+                return;
+            }
+            gateHeld = true;
+            var dailyLimit = participation.DailyRecapLimit(guild, user, payload["member"]);
+            if (!recapService.TryBeginRequest(key, requestedAt, dailyLimit, recapCooldownSeconds, out var rejection))
+            {
+                // A concurrent request may have finished between the cache check and taking the gate.
+                await RespondRecapResultAsync(payload,
+                    recapService.TryGetCooldownRecap(key, requestedAt, out cached) ? cached : rejection);
+                return;
+            }
+            var source = await SendRestJsonAsync($"https://discord.com/api/v10/channels/{sourceChannel}", "GET");
+            if (source?.Value<string>("guild_id") != guild)
+            {
+                await RespondRecapResultAsync(payload, "Use `/recap` in the server containing the configured polbots stream.");
+                return;
+            }
+            var reports = await DiscordRecapService.ReadReportsAsync(sourceChannel, since, requestedAt,
+                url => SendRestJsonAsync(url, "GET"));
+            if (string.IsNullOrWhiteSpace(reports))
+            {
+                await RespondRecapResultAsync(payload, "No new polbots character reports in that window.");
+                return;
+            }
+            var instructions = await File.ReadAllTextAsync(DiscordRecapService.PromptPath);
+            var input = DiscordRecapService.BuildInput(reports, since, requestedAt,
+                string.IsNullOrWhiteSpace(option) ? previous?.Bulletin : null);
+            if (!recapService.TryReserveGeneration(key, DateTimeOffset.UtcNow, dailyLimit, out rejection))
+            {
+                await RespondRecapResultAsync(payload, rejection);
+                return;
+            }
+            var generated = await GenerateRecapAsync(instructions, input);
+            var bulletin = DiscordRecapService.FormatBulletin(generated, since, requestedAt);
+            await RespondRecapResultAsync(payload, bulletin);
+            // Delivery failures must leave the user's window available for another request.
+            try { recapService.Save(key, requestedAt, bulletin); }
+            catch (Exception)
+            {
+                Debug.LogWarning("Discord recap was delivered but its checkpoint could not be saved.");
+                await RespondRecapResultAsync(payload, bulletin + "\n*Checkpoint could not be saved; the next request may repeat this window.*");
+            }
+        }
+        catch (ArgumentException e) { await RespondRecapResultAsync(payload, e.Message); }
+        catch (InvalidOperationException e) { await RespondRecapResultAsync(payload, e.Message); }
+        catch (Exception)
+        {
+            // REST exception messages may contain interaction tokens; don't log them.
+            Debug.LogWarning("Discord recap failed. Check report-channel access, the Recap prompt and LLM configuration.");
+            await RespondRecapResultAsync(payload, "Couldn't prepare your recap. Check bot access to report history, the Recap prompt and model configuration. Your checkpoint has not moved. If model generation started, that attempt still counts toward your daily limit.");
+        }
+        finally { if (gateHeld) recapGate.Release(); }
+    }
+
+    protected virtual Task<string> GenerateRecapAsync(string instructions, string reports) =>
+        DiscordRecapGenerator.GenerateAsync(instructions, reports);
+
+    private Task RespondRecapResultAsync(JToken payload, string content)
+    {
+        var appId = payload.Value<string>("application_id") ?? applicationId;
+        var token = payload.Value<string>("token");
+        return SendRestRequestAsync($"https://discord.com/api/v10/webhooks/{appId}/{token}/messages/@original", "PATCH",
+            new { content, allowed_mentions = new { parse = Array.Empty<string>() } });
     }
 
     private async Task HandleIdeaCommandAsync(JToken payload)
@@ -694,7 +805,7 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
             }
             if (source.images.Any(image => string.IsNullOrEmpty(image.DataBase64)))
             {
-                await RespondIdeaResultAsync(payload, "One or more images could not be downloaded or exceeded the image limits. Nothing was queued; please use PNG/JPEG images up to 2 MiB and try again.", true);
+                await RespondIdeaResultAsync(payload, "One or more images could not be downloaded or exceeded the image limits. Nothing was queued; please use PNG/JPEG images up to 20 MB and try again.", true);
                 return;
             }
         }
@@ -797,6 +908,16 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     private object[] BuildSlashCommandsPayload()
     {
         var commands = new List<object>();
+        if (!string.IsNullOrWhiteSpace(recapSourceChannelId))
+            commands.Add(new
+            {
+                name = "recap", description = "A private, concise polbots bulletin since your last recap", type = 1,
+                options = new object[] { new
+                {
+                    type = 3, name = "since", required = false,
+                    description = "Optional: 6h, 2d, or 2026-11-28T09:00:00-07:00. Defaults to your last recap.", max_length = 40
+                } }
+            });
         if (enableIdeaCommand)
         {
             commands.Add(new
@@ -826,7 +947,7 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
                 {
                     type = 11,
                     name,
-                    description = "Optional PNG/JPEG image context (up to 2 MiB)",
+                    description = "Optional PNG/JPEG image context (up to 20 MB)",
                     required = false
                 })).Concat(new object[] { new
                 {

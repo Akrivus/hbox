@@ -21,7 +21,7 @@ public static class ImageAttachmentService
                 try
                 {
                     var bytes = await (download ?? DownloadAsync)(image.Url);
-                    if (!TryReadImage(bytes, out var mime)) throw new InvalidDataException("Expected a PNG or JPEG, at most 2 MiB and 16 million pixels.");
+                    if (!TryReadImage(bytes, out var mime)) throw new InvalidDataException("Expected a PNG or JPEG, at most 20 MB and 16 million pixels.");
                     image.MimeType = mime;
                     image.DataBase64 = Convert.ToBase64String(bytes);
                     using var hash = SHA256.Create();
@@ -81,14 +81,14 @@ public static class ImageAttachmentService
                 url = new Uri(uri, response.Headers["Location"] ?? throw new InvalidDataException("Missing image redirect.")).AbsoluteUri;
                 continue;
             }
-            if (response.ContentLength > ImageAttachmentContext.MaxImageBytes) throw new InvalidDataException("Image exceeds 2 MiB.");
+            if (response.ContentLength > ImageAttachmentContext.MaxImageBytes) throw new InvalidDataException("Image exceeds 20 MB.");
             using var input = response.GetResponseStream();
             using var output = new MemoryStream();
             var buffer = new byte[8192];
             int count;
             while ((count = await input.ReadAsync(buffer, 0, buffer.Length, timeout.Token)) != 0)
             {
-                if (output.Length + count > ImageAttachmentContext.MaxImageBytes) throw new InvalidDataException("Image exceeds 2 MiB.");
+                if (output.Length + count > ImageAttachmentContext.MaxImageBytes) throw new InvalidDataException("Image exceeds 20 MB.");
                 output.Write(buffer, 0, count);
             }
             return output.ToArray();

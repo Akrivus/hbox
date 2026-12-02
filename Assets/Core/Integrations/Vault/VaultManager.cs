@@ -1,11 +1,13 @@
 ﻿using System.Collections;
-using System.Diagnostics;
+using System.IO;
+using System.Threading;
 using UnityEngine;
 
 public class VaultManager : MonoBehaviour
 {
     public static VaultManager Instance => _instance ??= FindFirstObjectByType<VaultManager>();
     private static VaultManager _instance;
+    private readonly CancellationTokenSource shutdown = new CancellationTokenSource();
 
     private void Awake()
     {
@@ -16,21 +18,21 @@ public class VaultManager : MonoBehaviour
     {
         do
         {
-           yield return new WaitForSeconds(300f);
-            RunGitPullVault();
+            yield return new WaitForSecondsRealtime(300f);
+            Debug.Log("Vault git pull started.");
+            var pull = VaultGitPull.RunAsync(Path.GetFullPath("./Vault"), shutdown.Token);
+            while (!pull.IsCompleted)
+                yield return null;
+            if (pull.IsFaulted)
+                Debug.LogWarning($"Vault git pull failed: {pull.Exception.GetBaseException().Message}");
+            else if (!pull.IsCanceled)
+                Debug.Log($"Vault git pull completed: {pull.Result.Trim()}");
         } while (Application.isPlaying);
     }
 
-    static void RunGitPullVault()
+    private void OnDestroy()
     {
-        Process.Start(new ProcessStartInfo
-        {
-            FileName = "git",
-            Arguments = "-C \"./Vault\" pull --no-ff --no-edit",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        }).WaitForExit();
+        shutdown.Cancel();
+        if (_instance == this) _instance = null;
     }
 }

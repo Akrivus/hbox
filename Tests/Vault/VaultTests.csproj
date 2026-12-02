@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <OutputPath>../../Temp/VaultTests/bin/</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Assets/Core/Integrations/Vault/VaultGitPull.cs" />
+    <Compile Include="../../Assets/Core/Integrations/Vault/VaultManager.cs" />
+    <Compile Include="VaultTests.cs" />
+    <Compile Include="UnityStubs.cs" />
+  </ItemGroup>
+</Project>

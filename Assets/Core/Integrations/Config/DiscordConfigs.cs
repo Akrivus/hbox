@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 
 public class DiscordConfigs : IConfig
 {
@@ -11,6 +11,11 @@ public class DiscordConfigs : IConfig
     public string ApplicationId { get; set; }
     public string[] SlashCommandGuildIds { get; set; }
     public bool EnableIdeaCommand { get; set; } = true;
+    public string RecapSourceChannelId { get; set; }
+    public int RecapCooldownSeconds { get; set; } = 300;
+    public int DefaultDailyRecapLimit { get; set; } = 3;
+    public int BoosterDailyRecapLimit { get; set; } = 10;
+    public int AdminDailyRecapLimit { get; set; } = 30;
     public Dictionary<string, DiscordSubmissionChannelConfigs> SubmissionChannels { get; set; }
     public int DefaultDailyIdeaLimit { get; set; } = 3;
     public int BoosterDailyIdeaLimit { get; set; } = 10;

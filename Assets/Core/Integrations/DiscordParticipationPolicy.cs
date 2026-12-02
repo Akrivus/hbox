@@ -16,6 +16,9 @@ public sealed class DiscordParticipationPolicy
     private int regularLimit;
     private int boosterLimit;
     private int adminLimit;
+    private int regularRecapLimit;
+    private int boosterRecapLimit;
+    private int adminRecapLimit;
 
     public DiscordParticipationPolicy(DiscordConfigs config)
     {
@@ -32,6 +35,9 @@ public sealed class DiscordParticipationPolicy
             regularLimit = Math.Max(1, config?.DefaultDailyIdeaLimit ?? 3);
             boosterLimit = Math.Max(regularLimit, config?.BoosterDailyIdeaLimit ?? 10);
             adminLimit = Math.Max(boosterLimit, config?.AdminDailyIdeaLimit ?? 30);
+            regularRecapLimit = Math.Max(0, config?.DefaultDailyRecapLimit ?? 3);
+            boosterRecapLimit = Math.Max(regularRecapLimit, config?.BoosterDailyRecapLimit ?? 10);
+            adminRecapLimit = Math.Max(boosterRecapLimit, config?.AdminDailyRecapLimit ?? 30);
         }
     }
 
@@ -81,6 +87,12 @@ public sealed class DiscordParticipationPolicy
     {
         var weight = VoteWeight(guildId, userId, member);
         return weight == 3 ? adminLimit : weight == 2 ? boosterLimit : regularLimit;
+    }
+
+    public int DailyRecapLimit(string guildId, string userId, JToken member)
+    {
+        var weight = VoteWeight(guildId, userId, member);
+        return weight == 3 ? adminRecapLimit : weight == 2 ? boosterRecapLimit : regularRecapLimit;
     }
 
     private static HashSet<string> Ids(string[] values) => new HashSet<string>(

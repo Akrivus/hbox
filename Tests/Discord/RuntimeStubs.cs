@@ -97,3 +97,7 @@ public static class DiscordRateLimit
 {
     public static bool TryGetRetryDelay(WebException error, out TimeSpan delay) { delay = default; return false; }
 }
+public static class DiscordRecapGenerator
+{
+    public static Task<string> GenerateAsync(string instructions, string reports) => throw new Exception("Unexpected live recap generation");
+}

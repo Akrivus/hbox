@@ -47,7 +47,7 @@ public static class DiscordIdeaSubmission
         var mime = attachment.Value<string>("content_type")?.Split(';')[0].Trim().ToLowerInvariant();
         var extension = Path.GetExtension(fileName).ToLowerInvariant();
         if (size == null || size <= 0 || size > ImageAttachmentContext.MaxImageBytes)
-            throw new ArgumentException("Each image must be at most 2 MiB.");
+            throw new ArgumentException("Each image must be at most 20 MB.");
         if ((mime != null && mime != "image/png" && mime != "image/jpeg") ||
             (mime == null && extension != ".png" && extension != ".jpg" && extension != ".jpeg"))
             throw new ArgumentException("Image uploads must be PNG or JPEG files.");

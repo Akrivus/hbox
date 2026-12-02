@@ -78,6 +78,9 @@ static class Tests
         Check(RedditImageAttachments.Parse(gallery).Count == 4, "image count bounded");
         var bytes = File.ReadAllBytes(Path.Combine(root, "Assets/Scenes/PBNN/Fixtures/LocalImage.bytes"));
         Check(ImageAttachmentService.TryReadImage(bytes, out var mime) && mime == "image/jpeg", "real JPEG fixture accepted");
+        var largeJpeg = new byte[20 * 1000 * 1000];
+        Array.Copy(bytes, largeJpeg, bytes.Length);
+        Check(ImageAttachmentService.TryReadImage(largeJpeg, out mime) && mime == "image/jpeg", "20 MB JPEG accepted at the upload boundary");
         var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aO9sAAAAASUVORK5CYII=");
         Check(ImageAttachmentService.TryReadImage(png, out mime) && mime == "image/png", "PNG accepted");
         Check(!ImageAttachmentService.TryReadImage(new byte[ImageAttachmentContext.MaxImageBytes + 1], out _) &&
