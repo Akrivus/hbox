@@ -131,6 +131,15 @@ static class RecapTests
         await Command(dailyRetry, limitedUser);
         Check(dailyRetry.Input == null && !dailyRetry.Requests.Any(request => request.Method == "GET") &&
             dailyRetry.Requests.Last().Body.Value<string>("content").Contains("1/1"), "failed model attempt counts, daily rejection avoids history/model calls");
+        var registration = new RecapRegistrationBot();
+        registration.Configure(new DiscordConfigs { ApplicationId = "20", BotToken = "test", RecapSourceChannelId = "2",
+            SlashCommandGuildIds = new[] { "1" } });
+        await Dispatch(registration, "READY", JObject.Parse("{application:{id:'20'},user:{id:'20'},session_id:'test'}"));
+        Check(registration.Registrations.Count == 1 && registration.Registrations[0].Commands.Any(command => command.Value<string>("name") == "recap"),
+            "fresh gateway session registers recap in configured server");
+        await Dispatch(registration, "RESUMED", new JObject());
+        Check(registration.Registrations.Count == 2 && registration.Registrations[1].Commands.Any(command => command.Value<string>("name") == "recap"),
+            "resumed gateway session refreshes recap registration");
         Console.WriteLine($"{checks} recap regression checks passed.");
     }
 
@@ -181,7 +190,19 @@ static class RecapTests
     };
     private static Task Command(DiscordBotService bot, JObject payload) => (Task)typeof(DiscordBotService)
         .GetMethod("HandleApplicationCommandAsync", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(bot, new object[] { payload });
+    private static Task Dispatch(DiscordBotService bot, string type, JObject payload) => (Task)typeof(DiscordBotService)
+        .GetMethod("HandleDispatchAsync", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(bot, new object[] { type, payload });
     private static void Check(bool passed, string message) { if (!passed) throw new Exception(message); checks++; }
+}
+
+sealed class RecapRegistrationBot : DiscordBotService
+{
+    public List<(string Url, JArray Commands)> Registrations = new List<(string, JArray)>();
+    protected override Task SendRestRequestAsync(string url, string method, object payload = null)
+    {
+        if (method == "PUT") Registrations.Add((url, JArray.FromObject(payload)));
+        return Task.CompletedTask;
+    }
 }
 
 sealed class RecapBot : DiscordBotService

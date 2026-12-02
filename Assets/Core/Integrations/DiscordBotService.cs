@@ -340,6 +340,9 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
                 Debug.Log("Discord bot session is ready.");
                 await RegisterSlashCommandsAsync();
                 break;
+            case "RESUMED":
+                await RegisterSlashCommandsAsync();
+                break;
             case "MESSAGE_REACTION_ADD":
                 HandleReactionEvent(payload, true);
                 break;
@@ -892,17 +895,24 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     private async Task RegisterSlashCommandsAsync()
     {
         if (string.IsNullOrWhiteSpace(applicationId) || string.IsNullOrWhiteSpace(botToken))
+        {
+            Debug.LogWarning("Discord command registration skipped: application ID or bot token is missing.");
             return;
+        }
 
         var commands = BuildSlashCommandsPayload();
         if (slashCommandGuildIds.Length == 0)
         {
             await PutJsonAsync($"https://discord.com/api/v10/applications/{applicationId}/commands", commands);
+            Debug.Log($"Discord registered {commands.Length} global command(s); recap enabled: {!string.IsNullOrWhiteSpace(recapSourceChannelId)}.");
             return;
         }
 
         foreach (var guildId in slashCommandGuildIds)
+        {
             await PutJsonAsync($"https://discord.com/api/v10/applications/{applicationId}/guilds/{guildId}/commands", commands);
+            Debug.Log($"Discord registered {commands.Length} command(s) for guild {guildId}; recap enabled: {!string.IsNullOrWhiteSpace(recapSourceChannelId)}.");
+        }
     }
 
     private object[] BuildSlashCommandsPayload()
