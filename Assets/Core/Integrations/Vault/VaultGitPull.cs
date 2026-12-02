@@ -7,12 +7,24 @@ using System.Threading.Tasks;
 // No Unity calls: process startup, waiting, and output handling all run off the main thread.
 public static class VaultGitPull
 {
-    public static Task<string> RunAsync(string directory, CancellationToken cancellationToken)
+    public static async Task<string> RunAsync(string directory, CancellationToken cancellationToken)
+    {
+        // Prod is a mirror of main: never merge or reset after a failed fetch.
+        // Explicitly update origin/main even if the clone has a custom fetch mapping.
+        var fetch = await RunProcessAsync(StartInfo(directory,
+            "fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main"),
+            TimeSpan.FromSeconds(120), cancellationToken);
+        var reset = await RunProcessAsync(StartInfo(directory,
+            "reset --hard refs/remotes/origin/main"), TimeSpan.FromSeconds(120), cancellationToken);
+        return fetch + reset;
+    }
+
+    private static ProcessStartInfo StartInfo(string directory, string arguments)
     {
         var start = new ProcessStartInfo
         {
             FileName = "git",
-            Arguments = "pull --no-ff --no-edit",
+            Arguments = arguments,
             WorkingDirectory = directory,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -21,7 +33,7 @@ public static class VaultGitPull
         };
         start.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
         start.EnvironmentVariables["GCM_INTERACTIVE"] = "Never";
-        return RunProcessAsync(start, TimeSpan.FromSeconds(120), cancellationToken);
+        return start;
     }
 
     internal static Task<string> RunProcessAsync(ProcessStartInfo start, TimeSpan timeout, CancellationToken cancellationToken)

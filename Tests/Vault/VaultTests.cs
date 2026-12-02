@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -65,8 +66,72 @@ internal static class VaultTests
             await Expect<OperationCanceledException>(Run("hang", TimeSpan.FromSeconds(5), cancellation.Token), _ => true);
         }
         Console.WriteLine("PASS: Cancellation before startup prevents the process from starting");
+        await CheckMirrorUpdate();
         return 0;
     }
+
+    private static async Task CheckMirrorUpdate()
+    {
+        // Real Git fixture, isolated from both workspace repositories; retained under ignored Temp.
+        var fixture = Path.GetFullPath(Path.Combine("Temp", "VaultTests", "repos", Guid.NewGuid().ToString("N")));
+        var remote = Path.Combine(fixture, "origin");
+        var clone = Path.Combine(fixture, "prod");
+        Directory.CreateDirectory(remote);
+        await Git(remote, "init -b main");
+        await Identity(remote);
+        File.WriteAllText(Path.Combine(remote, ".gitignore"), "**/Inputs/\n**/Outputs/\n**/Memories/\n");
+        File.WriteAllText(Path.Combine(remote, "prompt.md"), "base\n");
+        await Git(remote, "add .");
+        await Git(remote, "commit -m initial");
+        await Git(fixture, "clone \"" + remote + "\" \"" + clone + "\"");
+        await Identity(clone);
+        File.WriteAllText(Path.Combine(clone, "prompt.md"), "local edit\n");
+        await Git(clone, "add prompt.md");
+        await Git(clone, "commit -m local");
+        File.WriteAllText(Path.Combine(remote, "prompt.md"), "upstream edit\n");
+        await Git(remote, "add prompt.md");
+        await Git(remote, "commit -m upstream");
+        await Git(clone, "fetch origin");
+        await Expect<InvalidOperationException>(Git(clone, "merge --no-edit origin/main"), _ => true);
+        Check(File.Exists(Path.Combine(clone, ".git", "MERGE_HEAD")), "Fixture has an unresolved merge");
+
+        var diagnostics = new[] { "Inputs", "Outputs", "Memories" };
+        foreach (var folder in diagnostics)
+        {
+            var location = Path.Combine(clone, "polbots", folder);
+            Directory.CreateDirectory(location);
+            File.WriteAllText(Path.Combine(location, "diagnostic.txt"), "preserve " + folder);
+        }
+        await VaultGitPull.RunAsync(clone, CancellationToken.None);
+        Check(!File.Exists(Path.Combine(clone, ".git", "MERGE_HEAD")) &&
+            File.ReadAllText(Path.Combine(clone, "prompt.md")) == "upstream edit\n" &&
+            (await Git(clone, "rev-parse HEAD")).Trim() == (await Git(remote, "rev-parse HEAD")).Trim(),
+            "Fetch/reset recovers an unresolved merge and matches remote main");
+        foreach (var folder in diagnostics)
+            Check(File.ReadAllText(Path.Combine(clone, "polbots", folder, "diagnostic.txt")) == "preserve " + folder,
+                "Ignored " + folder + " data survives hard reset");
+
+        File.WriteAllText(Path.Combine(clone, "prompt.md"), "keep on fetch failure\n");
+        await Git(clone, "remote set-url origin \"" + Path.Combine(fixture, "missing") + "\"");
+        await Expect<InvalidOperationException>(VaultGitPull.RunAsync(clone, CancellationToken.None), _ => true);
+        Check(File.ReadAllText(Path.Combine(clone, "prompt.md")) == "keep on fetch failure\n",
+            "Failed fetch skips reset and preserves the working tree");
+    }
+
+    private static async Task Identity(string directory)
+    {
+        await Git(directory, "config user.name VaultTests");
+        await Git(directory, "config user.email vault-tests@example.invalid");
+        await Git(directory, "config commit.gpgsign false");
+    }
+
+    private static Task<string> Git(string directory, string arguments) => VaultGitPull.RunProcessAsync(
+        new ProcessStartInfo
+        {
+            FileName = "git", Arguments = arguments, WorkingDirectory = directory,
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        }, TimeSpan.FromSeconds(15), CancellationToken.None);
 
     private static Task<string> Run(string mode, TimeSpan timeout, CancellationToken token) =>
         VaultGitPull.RunProcessAsync(Start(mode), timeout, token);

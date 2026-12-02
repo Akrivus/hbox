@@ -19,14 +19,14 @@ public class VaultManager : MonoBehaviour
         do
         {
             yield return new WaitForSecondsRealtime(300f);
-            Debug.Log("Vault git pull started.");
+            Debug.Log("Vault sync started (fetch origin main, then hard reset).");
             var pull = VaultGitPull.RunAsync(Path.GetFullPath("./Vault"), shutdown.Token);
             while (!pull.IsCompleted)
                 yield return null;
             if (pull.IsFaulted)
-                Debug.LogWarning($"Vault git pull failed: {pull.Exception.GetBaseException().Message}");
+                Debug.LogWarning($"Vault sync failed: {pull.Exception.GetBaseException().Message}");
             else if (!pull.IsCanceled)
-                Debug.Log($"Vault git pull completed: {pull.Result.Trim()}");
+                Debug.Log($"Vault sync completed: {pull.Result.Trim()}");
         } while (Application.isPlaying);
     }
 
