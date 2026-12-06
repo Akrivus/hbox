@@ -10,9 +10,14 @@
   <ItemGroup>
     <Compile Include="../../Assets/Core/Integrations/DiscordParticipationPolicy.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordReactionVotes.cs" />
+    <Compile Include="../../Assets/Core/Integrations/DiscordPremiereState.cs" />
+    <Compile Include="../../Assets/Core/Integrations/Config/ConfigManager.cs" />
+    <Compile Include="RuntimeCommandTests.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordBotService.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordRecapService.cs" />
     <Compile Include="RecapTests.cs" />
+    <Compile Include="EpisodeReportTests.cs" />
+    <Compile Include="../../Assets/Core/Integrations/EpisodeReportArchive.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordIdeaSubmission.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordSubmissionMessage.cs" />
     <Compile Include="../../Assets/Core/Integrations/Sources/WebSourceDocument.cs" />

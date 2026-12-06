@@ -9,8 +9,15 @@ using Newtonsoft.Json.Linq;
 static class Tests
 {
     private static int checks;
-    static async Task Main()
+    static async Task Main(string[] args)
     {
+        if (args.Contains("--runtime-only")) { await RuntimeCommandTests.Run(); return; }
+        if (args.Contains("--pins-only"))
+        {
+            await PinLifecycle();
+            Console.WriteLine($"{checks} Discord pin lifecycle checks passed.");
+            return;
+        }
         SubmissionConfigCompatibility();
         var config = new DiscordConfigs { AdminUserIds = new[] { "admin" }, AdminRoleIds = new[] { "admin-role" }, BoosterRoleIds = new[] { "boost-role" } };
         var policy = new DiscordParticipationPolicy(config);
@@ -85,7 +92,68 @@ static class Tests
         await SubmissionsIntake();
         await CommandSubmissionPolicy();
         await RecapTests.Run();
+        await PinLifecycle();
+        await RuntimeCommandTests.Run();
         Console.WriteLine($"{checks} Discord regression checks passed.");
+    }
+
+    static async Task PinLifecycle()
+    {
+        UnityEngine.Application.persistentDataPath ??= Path.Combine(Path.GetFullPath("Temp/DiscordTests"), Guid.NewGuid().ToString("N"));
+        var bot = new PinBot();
+        typeof(DiscordBotService).GetField("enableBot", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(bot, true);
+        typeof(DiscordBotService).GetField("botToken", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(bot, "fake");
+        var playing = new DiscordPostedMessage { channel_id = "stream", id = "episode" };
+        bot.PinNowPlayingMessage(playing);
+        bot.UnpinNowPlayingMessage(playing);
+        Check(bot.Requests.SequenceEqual(new[] { "PUT:episode" }), "unpin waits for pending pin response");
+        bot.HoldPin.SetResult(true);
+        await bot.PinFinished.Task;
+        await bot.CleanupPinsAsync();
+        Check(bot.Requests.SequenceEqual(new[] { "PUT:episode", "DELETE:episode" }), "episode is unpinned after pending pin completes");
+        bot.PinNowPlayingMessage(playing);
+        Check(bot.Requests.Count == 2, "shutdown prevents late callbacks from pinning");
+
+        bot = new PinBot(); bot.HoldPin.SetResult(true);
+        typeof(DiscordBotService).GetField("enableBot", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(bot, true);
+        typeof(DiscordBotService).GetField("botToken", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(bot, "fake");
+        bot.PinNowPlayingMessage(playing);
+        bot.PinPitchMessage(new DiscordPostedMessage { channel_id = "stream", id = "resumable" });
+        bot.PinPitchMessage(new DiscordPostedMessage { channel_id = "stream", id = "forgotten" });
+        PitchCandidateStore.ResumableVotes.Add("stream/resumable");
+        await bot.CleanupPinsAsync();
+        Check(bot.Requests.Contains("DELETE:episode") && bot.Requests.Contains("DELETE:forgotten") && !bot.Requests.Contains("DELETE:resumable"), "shutdown removes ephemeral pins and preserves durable active votes");
+        await bot.CleanupPinsAsync();
+        Check(bot.Requests.Count(request => request == "DELETE:episode") == 1, "shutdown cleanup is idempotent");
+
+        bot = new PinBot();
+        bot.Configure(new DiscordConfigs { BotToken = "fake-pins", ApplicationId = "pin-tests" });
+        typeof(DiscordBotService).GetField("enableBot", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(bot, true);
+        bot.PinNowPlayingMessage(playing); // Hold the queue while the pitch is approved.
+        var stillVoting = true;
+        bot.PinPitchMessage(new DiscordPostedMessage { channel_id = "stream", id = "approved-before-pin" }, null, () => stillVoting);
+        stillVoting = false;
+        bot.HoldPin.SetResult(true);
+        await bot.PinFinished.Task;
+        // A following request drains earlier pin work through the same semaphore.
+        await (Task)typeof(DiscordBotService).GetMethod("UnpinNowPlayingMessageAsync", BindingFlags.NonPublic | BindingFlags.Instance)
+            .Invoke(bot, new object[] { playing });
+        Check(!bot.Requests.Contains("PUT:approved-before-pin"), "queued pin rechecks approval after waiting for another request");
+        await bot.CleanupPinsAsync();
+
+        bot = new PinBot(); bot.HoldPin.SetResult(true);
+        bot.Configure(new DiscordConfigs { BotToken = "fake-pins", ApplicationId = "retry-tests" });
+        typeof(DiscordBotService).GetField("enableBot", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(bot, true);
+        var candidate = new PitchCandidate { discordChannelId = "stream", discordMessageId = "approved", discordBotApplicationId = "retry-tests" };
+        bot.PinPitchMessage(new DiscordPostedMessage { channel_id = "stream", id = "approved" });
+        bot.FailUnpins = 1;
+        DiscordBotService.UnpinPitchMessage(candidate);
+        Check(!candidate.discordPinRemoved, "failed unpin is not acknowledged");
+        DiscordBotService.UnpinPitchMessage(candidate);
+        Check(candidate.discordPinRemoved && bot.Requests.Count(request => request == "DELETE:approved") == 2, "failed pitch cleanup can retry and confirms only success");
+        DiscordBotService.UnpinPitchMessage(candidate);
+        Check(bot.Requests.Count(request => request == "DELETE:approved") == 2, "confirmed pitch cleanup is not repeatedly sent");
+        Check(bot.Urls.All(url => url.Contains("/messages/pins/")), "pin operations use current Discord API endpoints");
     }
 
     static void SubmissionConfigCompatibility()
@@ -133,7 +201,7 @@ static class Tests
         var config = new DiscordConfigs { DefaultDailyIdeaLimit = 1 };
         var bot = new UploadBot(); bot.Configure(config);
         var schema = JArray.FromObject(typeof(DiscordBotService).GetMethod("BuildSlashCommandsPayload", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(bot, null));
-        var options = (JArray)schema[0]["options"];
+        var options = (JArray)schema.Single(command => command.Value<string>("name") == "idea")["options"];
         Check(options.Count == 7 && options.Take(2).All(option => option.Value<bool>("required")) && options.Skip(2).Take(4).All(option => option.Value<int>("type") == 11 && !option.Value<bool>("required")) && options.Last.Value<string>("name") == "context_only", "slash command schema offers four attachment slots and a context-only veto");
         var contextOnly = IdeaCommand(1);
         ((JArray)contextOnly["data"]["options"]).Add(new JObject { ["name"] = "context_only", ["type"] = 5, ["value"] = true });
@@ -305,6 +373,22 @@ static class Tests
     static Task Dispatch(DiscordBotService bot, string type, JToken payload) => (Task)typeof(DiscordBotService)
         .GetMethod("HandleDispatchAsync", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(bot, new object[] { type, payload });
     static void Check(bool passed, string message) { if (!passed) throw new Exception(message); checks++; }
+}
+
+sealed class PinBot : DiscordBotService
+{
+    public readonly List<string> Requests = new List<string>();
+    public readonly List<string> Urls = new List<string>();
+    public int FailUnpins;
+    public readonly TaskCompletionSource<bool> HoldPin = new TaskCompletionSource<bool>();
+    public readonly TaskCompletionSource<bool> PinFinished = new TaskCompletionSource<bool>();
+    protected override async Task SendRestRequestAsync(string url, string method, object payload = null)
+    {
+        Requests.Add(method + ":" + url.Split('/').Last());
+        Urls.Add(url);
+        if (method == "PUT") { await HoldPin.Task; PinFinished.TrySetResult(true); }
+        if (method == "DELETE" && FailUnpins-- > 0) throw new IOException("temporary connection failure");
+    }
 }
 
 sealed class UploadBot : DiscordBotService

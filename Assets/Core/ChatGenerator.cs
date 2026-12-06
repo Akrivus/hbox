@@ -82,7 +82,7 @@ public class ChatGenerator : MonoBehaviour
         do
         {
             var idea = default(Idea);
-            yield return new WaitUntilTimer(() => ideaQueue.TryDequeue(out idea), 120);
+            yield return new WaitUntilTimer(() => !DeploymentDrain.IsDraining && ideaQueue.TryDequeue(out idea), 120);
 
             if (idea == null)
                 continue;
@@ -105,6 +105,11 @@ public class ChatGenerator : MonoBehaviour
 
     public async Task GenerateAndPlay(Idea idea)
     {
+        if (!DeploymentDrain.TryBeginGeneration())
+        {
+            ideaQueue.Enqueue(idea);
+            return;
+        }
         IsGenerating = true;
         try
         {
@@ -118,6 +123,7 @@ public class ChatGenerator : MonoBehaviour
         finally
         {
             IsGenerating = false;
+            DeploymentDrain.EndGeneration();
         }
     }
 

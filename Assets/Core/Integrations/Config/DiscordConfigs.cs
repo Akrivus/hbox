@@ -11,6 +11,8 @@ public class DiscordConfigs : IConfig
     public string ApplicationId { get; set; }
     public string[] SlashCommandGuildIds { get; set; }
     public bool EnableIdeaCommand { get; set; } = true;
+    public string RecapChannelKey { get; set; } = "polbots";
+    // Legacy identity migration only; recaps no longer read Discord message history.
     public string RecapSourceChannelId { get; set; }
     public int RecapCooldownSeconds { get; set; } = 300;
     public int DefaultDailyRecapLimit { get; set; } = 3;

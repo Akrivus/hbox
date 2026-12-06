@@ -47,9 +47,17 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     private string[] slashCommandGuildIds = Array.Empty<string>();
     private bool enableIdeaCommand = true;
     private string recapSourceChannelId;
+    private string recapChannelKey = "polbots";
     private int recapCooldownSeconds = 300;
     private DiscordRecapService recapService;
     private static readonly SemaphoreSlim recapGate = new SemaphoreSlim(1, 1);
+    private static readonly Dictionary<string, HistoryRequestWindow> historyWindows = new Dictionary<string, HistoryRequestWindow>();
+
+    private sealed class HistoryRequestWindow
+    {
+        public readonly SemaphoreSlim Gate = new SemaphoreSlim(1, 1);
+        public DateTimeOffset NextRequest;
+    }
     private Dictionary<string, DiscordSubmissionChannelConfigs> submissionChannels = new Dictionary<string, DiscordSubmissionChannelConfigs>();
     private static readonly HashSet<DiscordBotService> knownBots = new HashSet<DiscordBotService>();
     private static Dictionary<string, DiscordSubmissionChannelConfigs> allSubmissionChannels = new Dictionary<string, DiscordSubmissionChannelConfigs>();
@@ -58,6 +66,15 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     private int submissionsRevision;
     private DiscordParticipationPolicy participation = new DiscordParticipationPolicy(null);
     private DiscordReactionVotes reactionVotes;
+    private readonly SemaphoreSlim pinLock = new SemaphoreSlim(1, 1);
+    private readonly HashSet<string> pitchUnpinsInFlight = new HashSet<string>();
+    private readonly Dictionary<string, (DiscordPostedMessage Message, bool Pitch)> pinnedMessages = new Dictionary<string, (DiscordPostedMessage, bool)>();
+    private Task pinCleanup;
+    private bool closing;
+    private bool quitReady;
+    private bool quitRequested;
+    private SynchronizationContext unityContext;
+    private DiscordPremiereState PremiereState => DiscordPremiereState.Open(Path.Combine(Application.persistentDataPath, "hbox-discord-premieres.json"));
 
     private CancellationTokenSource lifetimeCts;
     private CancellationTokenSource heartbeatCts;
@@ -98,6 +115,7 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
             .ToArray() ?? Array.Empty<string>();
         enableIdeaCommand = config?.EnableIdeaCommand ?? true;
         recapSourceChannelId = config?.RecapSourceChannelId;
+        recapChannelKey = EpisodeReportArchive.Channel(config?.RecapChannelKey ?? "polbots");
         recapCooldownSeconds = Math.Max(0, config?.RecapCooldownSeconds ?? 300);
         recapService = new DiscordRecapService(Path.Combine(Application.persistentDataPath, "discord-recaps"));
         participation.Configure(config);
@@ -115,12 +133,16 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
 
     private void Start()
     {
+        unityContext = SynchronizationContext.Current;
         Instance = this;
+        Application.wantsToQuit += WantsToQuit;
         ChatManagerContext.Current.ConfigManager.RegisterConfig(typeof(DiscordConfigs), "discord", config => Configure((DiscordConfigs)config));
     }
 
     private void OnDestroy()
     {
+        Application.wantsToQuit -= WantsToQuit;
+        _ = CleanupPinsAsync();
         knownBots.Remove(this);
         RebuildSubmissionRoutes();
         if (Instance == this)
@@ -128,6 +150,50 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
 
         StopBot();
         sendLock.Dispose();
+    }
+
+    private bool WantsToQuit()
+    {
+        if (quitReady) return true;
+        if (!quitRequested)
+        {
+            quitRequested = true;
+            _ = FinishQuitAsync();
+        }
+        return false;
+    }
+
+    private async Task FinishQuitAsync()
+    {
+        // Let Unity finish dispatching wantsToQuit before requesting quit again.
+        await Task.Yield();
+        var cleanup = CleanupPinsAsync();
+        if (await Task.WhenAny(cleanup, Task.Delay(TimeSpan.FromSeconds(10))) != cleanup)
+            Debug.LogWarning("Discord pin cleanup did not finish within the shutdown grace period.");
+        quitReady = true;
+        Application.Quit();
+    }
+
+    private void OnApplicationQuit() => _ = CleanupPinsAsync();
+
+    public Task CleanupPinsAsync()
+    {
+        closing = true;
+        return pinCleanup ?? (pinCleanup = CleanupPinsCoreAsync());
+    }
+
+    private async Task CleanupPinsCoreAsync()
+    {
+        await pinLock.WaitAsync();
+        try
+        {
+            foreach (var pin in pinnedMessages.Values.ToArray())
+            {
+                if (pin.Pitch && PitchCandidateStore.CanResumeDiscordVote(pin.Message.channel_id, pin.Message.id)) continue;
+                await UnpinTrackedMessageAsync(pin.Message);
+            }
+        }
+        finally { pinLock.Release(); }
     }
 
     public void AddDefaultReplayReactions(DiscordPostedMessage message)
@@ -150,14 +216,14 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
         _ = AddDefaultReplayReactionsAsync(message);
     }
 
-    public void PinPitchMessage(DiscordPostedMessage message, IEnumerable<DiscordMessageRef> previousPitchMessages = null)
+    public void PinPitchMessage(DiscordPostedMessage message, IEnumerable<DiscordMessageRef> previousPitchMessages = null, Func<bool> shouldPin = null)
     {
         if (message == null || string.IsNullOrWhiteSpace(message.id) || string.IsNullOrWhiteSpace(message.channel_id))
             return;
         if (!enableBot || string.IsNullOrWhiteSpace(botToken))
             return;
 
-        _ = PinPitchMessageAsync(message, previousPitchMessages);
+        _ = PinTrackedMessageAsync(message, true, shouldPin);
     }
 
     public void PinNowPlayingMessage(DiscordPostedMessage message)
@@ -406,7 +472,7 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     }
 
     private int GatewayIntents => IntentGuilds | IntentGuildMessageReactions |
-        (allSubmissionChannels.Count == 0 && string.IsNullOrWhiteSpace(recapSourceChannelId) ? 0 : IntentGuildMessages | IntentMessageContent);
+        (allSubmissionChannels.Count == 0 ? 0 : IntentGuildMessages | IntentMessageContent);
 
     protected virtual Task PrepareSubmissionImagesAsync(WebSourceDocument source) => ImageAttachmentService.PrepareAsync(source.images, null);
 
@@ -439,9 +505,10 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
         candidate.discordBotApplicationId = applicationId;
         candidate.discordMessageId = posted.id;
         candidate.discordChannelId = posted.channel_id;
+        candidate.discordPinRemoved = false;
         candidate.status = PitchStatus.PostedForVote;
         store.Save(candidate);
-        PinPitchMessage(posted, previous);
+        PinPitchMessage(posted, previous, () => candidate.status == PitchStatus.PostedForVote);
         AddDefaultPitchReactions(posted);
     }
 
@@ -449,6 +516,33 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     {
         var bot = knownBots.FirstOrDefault(value => value.applicationId == candidate.discordBotApplicationId && !string.IsNullOrWhiteSpace(value.botToken));
         if (bot != null) _ = bot.DeleteBotPitchMessageAsync(candidate);
+    }
+
+    public static void UnpinPitchMessage(PitchCandidate candidate)
+    {
+        if (candidate == null || candidate.discordPinRemoved || string.IsNullOrWhiteSpace(candidate.discordMessageId) ||
+            string.IsNullOrWhiteSpace(candidate.discordChannelId)) return;
+        var key = $"{candidate.discordChannelId}/{candidate.discordMessageId}";
+        var bots = knownBots.Where(value => !string.IsNullOrWhiteSpace(value.botToken) &&
+            (string.IsNullOrWhiteSpace(candidate.discordBotApplicationId) || value.applicationId == candidate.discordBotApplicationId));
+        // Use the service that pinned the webhook card, so pin/unpin share ordering and credentials.
+        var bot = bots.OrderByDescending(value => value.pinnedMessages.ContainsKey(key))
+            .ThenByDescending(value => value.enableBot).FirstOrDefault();
+        if (bot != null) _ = bot.UnpinPitchMessageAsync(candidate, key);
+    }
+
+    private async Task UnpinPitchMessageAsync(PitchCandidate candidate, string key)
+    {
+        lock (pitchUnpinsInFlight) if (!pitchUnpinsInFlight.Add(key)) return;
+        try
+        {
+            if (await UnpinNowPlayingMessageAsync(new DiscordPostedMessage
+            {
+                channel_id = candidate.discordChannelId,
+                id = candidate.discordMessageId
+            })) PitchCandidateStore.ConfirmDiscordUnpin(candidate);
+        }
+        finally { lock (pitchUnpinsInFlight) pitchUnpinsInFlight.Remove(key); }
     }
 
     private async Task DeleteBotPitchMessageAsync(PitchCandidate candidate)
@@ -490,7 +584,8 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
                     Debug.Log($"Discord replay vote updated: {binding.slug} -> up {updated.upVotes}, down {updated.downVotes}, score {updated.voteScore}");
                 return updated != null;
             }
-            return PitchCandidateStore.TryApplyVote(messageId, channelId, upDelta, downDelta, source);
+            return PitchCandidateStore.TryApplyVote(messageId, channelId, upDelta, downDelta, source, userId,
+                reactionVotes.GetUpvoters(channelId, messageId));
         });
     }
 
@@ -522,48 +617,63 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
         }
     }
 
-    private async Task PinPitchMessageAsync(DiscordPostedMessage message, IEnumerable<DiscordMessageRef> previousPitchMessages)
+    private Task PinNowPlayingMessageAsync(DiscordPostedMessage message) => PinTrackedMessageAsync(message, false);
+
+    private async Task PinTrackedMessageAsync(DiscordPostedMessage message, bool pitch, Func<bool> shouldPin = null)
     {
+        await pinLock.WaitAsync();
         try
         {
+            if (closing || shouldPin?.Invoke() == false) return;
+            // Track before sending: a failed response can still mean Discord applied the pin.
+            pinnedMessages[$"{message.channel_id}/{message.id}"] = (message, pitch);
             await PinMessageAsync(message.channel_id, message.id);
         }
         catch (Exception e)
         {
-            Debug.LogWarning($"Discord bot failed to pin pitch message: {e.Message}");
+            Debug.LogWarning($"Discord bot failed to pin message: {e.Message}");
         }
+        finally { pinLock.Release(); }
     }
 
-    private async Task PinNowPlayingMessageAsync(DiscordPostedMessage message)
+    private async Task<bool> UnpinNowPlayingMessageAsync(DiscordPostedMessage message)
     {
-        try
-        {
-            await PinMessageAsync(message.channel_id, message.id);
-        }
-        catch (Exception e)
-        {
-            Debug.LogWarning($"Discord bot failed to pin now playing message: {e.Message}");
-        }
+        if (string.IsNullOrWhiteSpace(message?.channel_id) || string.IsNullOrWhiteSpace(message.id)) return false;
+        await pinLock.WaitAsync();
+        try { return await UnpinTrackedMessageAsync(message); }
+        finally { pinLock.Release(); }
     }
 
-    private async Task UnpinNowPlayingMessageAsync(DiscordPostedMessage message)
+    private async Task<bool> UnpinTrackedMessageAsync(DiscordPostedMessage message)
     {
+        var key = $"{message.channel_id}/{message.id}";
+        // Retain failed cleanup requests, including messages restored from an earlier run.
+        pinnedMessages[key] = (message, false);
         try
         {
             await UnpinMessageAsync(message.channel_id, message.id);
+            pinnedMessages.Remove(key);
+            return true;
+        }
+        catch (WebException e) when ((e.Response as HttpWebResponse)?.StatusCode == HttpStatusCode.NotFound)
+        {
+            pinnedMessages.Remove(key);
+            return true;
         }
         catch (Exception e)
         {
-            Debug.LogWarning($"Discord bot failed to unpin now playing message: {e.Message}");
+            Debug.LogWarning($"Discord bot failed to unpin {message.channel_id}/{message.id}: {e.Message}");
+            return false;
         }
     }
 
     private async Task HandleInteractionAsync(JToken payload)
     {
         var type = payload?["type"]?.Value<int>() ?? 0;
-
-        switch (type)
+        try
         {
+            switch (type)
+            {
             case InteractionPingType:
                 await RespondToInteractionAsync(payload, ChannelMessageWithSourceResponseType, new { content = "pong" });
                 break;
@@ -573,6 +683,17 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
             case ApplicationCommandType:
                 await HandleApplicationCommandAsync(payload);
                 break;
+            }
+        }
+        catch (Exception e)
+        {
+            // This handler is launched by the gateway without an awaiting caller. In particular,
+            // the initial ACK happens before the recap's generation error handler is entered.
+            // Never include exception messages/URLs: Discord callback URLs contain secrets.
+            var http = (e as WebException)?.Response as HttpWebResponse;
+            var status = e.Data["DiscordHttpStatus"]?.ToString() ?? (http == null ? "none" : ((int)http.StatusCode).ToString(CultureInfo.InvariantCulture));
+            Debug.LogWarning($"Discord interaction {payload?["id"]?.Value<string>() ?? "unknown"} failed: {e.GetType().Name}, HTTP {status}. " +
+                "Check whether the recap acknowledgment was sent; no generation should start if that request failed.");
         }
     }
 
@@ -607,6 +728,16 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     private async Task HandleApplicationCommandAsync(JToken payload)
     {
         var commandName = payload?["data"]?["name"]?.Value<string>();
+        if (commandName == "stream")
+        {
+            await HandleStreamCommandAsync(payload);
+            return;
+        }
+        if (commandName == "refresh")
+        {
+            await HandleRefreshCommandAsync(payload);
+            return;
+        }
         if (string.Equals(commandName, "recap", StringComparison.OrdinalIgnoreCase))
         {
             await HandleRecapCommandAsync(payload);
@@ -625,13 +756,107 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
         });
     }
 
+    private bool IsAdminInteraction(JToken payload)
+    {
+        var user = payload?["member"]?["user"]?.Value<string>("id") ?? payload?["user"]?.Value<string>("id");
+        return !string.IsNullOrWhiteSpace(user) && participation.VoteWeight(payload?.Value<string>("guild_id"), user, payload?["member"]) == 3;
+    }
+
+    private Task PrivateReplyAsync(JToken payload, string content) => RespondToInteractionAsync(payload,
+        ChannelMessageWithSourceResponseType, new { content, flags = 64, allowed_mentions = new { parse = Array.Empty<string>() } });
+
+    private async Task HandleStreamCommandAsync(JToken payload)
+    {
+        var value = GetStringOption(payload, "set");
+        if (value != null && !IsAdminInteraction(payload))
+        {
+            await PrivateReplyAsync(payload, "Access denied. Only admins can change the stream URL.");
+            return;
+        }
+        try
+        {
+            if (value != null) PremiereState.SetStreamUrl(value);
+            await PrivateReplyAsync(payload, PremiereState.StreamUrl is string url
+                ? (value == null ? "Watch the stream: " : "Stream URL saved: ") + "<" + url + ">"
+                : "No stream URL is set. An admin can set one with `/stream set:<url>`.");
+        }
+        catch (ArgumentException e) { await PrivateReplyAsync(payload, e.Message); }
+        catch (Exception e)
+        {
+            Debug.LogWarning("Discord stream URL could not be loaded or saved: " + e.Message);
+            await PrivateReplyAsync(payload, "The stream URL could not be loaded or saved. Check the application logs.");
+        }
+    }
+
+    private async Task HandleRefreshCommandAsync(JToken payload)
+    {
+        if (!IsAdminInteraction(payload))
+        {
+            await PrivateReplyAsync(payload, "Access denied. Only admins can refresh configs.");
+            return;
+        }
+        await RespondToInteractionAsync(payload, DeferredChannelMessageWithSourceResponseType, new { flags = 64 });
+        string result;
+        try { result = $"Reloaded configs for {await ReloadRuntimeConfigsAsync()} loaded contexts. Playback continues."; }
+        catch (Exception e)
+        {
+            Debug.LogWarning("Discord config refresh failed: " + e.Message);
+            result = "Config refresh failed; some settings may already have applied. Check the application logs.";
+        }
+        await RespondIdeaResultAsync(payload, result, true);
+    }
+
+    protected virtual Task<int> ReloadRuntimeConfigsAsync()
+    {
+        if (unityContext == null || SynchronizationContext.Current == unityContext) return Task.FromResult(ConfigManager.ReloadAll());
+        var completion = new TaskCompletionSource<int>();
+        unityContext.Post(_ =>
+        {
+            try { completion.SetResult(ConfigManager.ReloadAll()); }
+            catch (Exception e) { completion.SetException(e); }
+        }, null);
+        return completion.Task;
+    }
+
+    public async Task NotifyPremiereAsync(Idea idea, string title)
+    {
+        if (!enableBot || string.IsNullOrWhiteSpace(botToken) || string.IsNullOrWhiteSpace(idea?.PremiereApprovalId)) return;
+        try
+        {
+            if (!PremiereState.ClaimPremiere(idea.PremiereApprovalId)) return;
+            var url = PremiereState.StreamUrl;
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                Debug.LogWarning("Premiere DMs skipped because no stream URL is set. Use /stream set:<url> before the next premiere.");
+                return;
+            }
+            foreach (var user in (idea.PremiereDiscordUserIds ?? new List<string>()).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct())
+            {
+                try
+                {
+                    var channel = await SendRestJsonAsync("https://discord.com/api/v10/users/@me/channels", "POST", new { recipient_id = user });
+                    var channelId = channel?.Value<string>("id");
+                    if (string.IsNullOrWhiteSpace(channelId)) throw new InvalidDataException("Discord did not return a DM channel.");
+                    var heading = string.IsNullOrWhiteSpace(title) ? "An episode you approved" : title.Substring(0, Math.Min(title.Length, 250));
+                    await PostJsonAsync($"https://discord.com/api/v10/channels/{channelId}/messages", new
+                    {
+                        content = $"The pitch you voted for is premiering now: **{heading}**\nWatch: <{url}>",
+                        allowed_mentions = new { parse = Array.Empty<string>() }
+                    });
+                }
+                catch (Exception e) { Debug.LogWarning($"Premiere DM for approval {idea.PremiereApprovalId} could not be delivered: {e.Message}"); }
+            }
+        }
+        catch (Exception e) { Debug.LogWarning("Premiere notification state could not be saved; DMs skipped: " + e.Message); }
+    }
+
     private async Task HandleRecapCommandAsync(JToken payload)
     {
-        var sourceChannel = recapSourceChannelId;
+        var sourceChannel = recapChannelKey;
         var user = payload["member"]?["user"]?.Value<string>("id") ?? payload["user"]?.Value<string>("id");
         var guild = payload.Value<string>("guild_id");
-        if (string.IsNullOrWhiteSpace(sourceChannel) ||
-            string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(guild))
+        if (string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(guild) ||
+            (slashCommandGuildIds.Length > 0 && !slashCommandGuildIds.Contains(guild)))
         {
             await RespondToInteractionAsync(payload, ChannelMessageWithSourceResponseType, new
             {
@@ -641,80 +866,129 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
         }
         // Ack before history retrieval or model work; privacy is set on the initial response.
         await RespondToInteractionAsync(payload, DeferredChannelMessageWithSourceResponseType, new { flags = 64 });
+        using var reply = new DiscordRecapReplyWindow(content => RespondRecapResultAsync(payload, content),
+            WaitForRecapReplyWindowAsync, () => Debug.LogWarning("Discord recap could not update its long-running reply; a completed result will remain available on the next request."));
+        _ = reply.MonitorAsync();
         var gateHeld = false;
+        var drainHeld = false;
+        var progressFailed = false;
+        async Task ReportProgress(string message)
+        {
+            Debug.Log($"Discord recap interaction {payload.Value<string>("id")}: {message}");
+            if (progressFailed) return;
+            try { await reply.SendAsync(message); }
+            catch (Exception)
+            {
+                // Progress is best-effort; still attempt the final result if an interim edit fails.
+                progressFailed = true;
+                Debug.LogWarning("Discord recap progress update failed; the final result will still be attempted.");
+            }
+        }
         try
         {
             // Discord timestamps/snowflakes use milliseconds; use the same boundary for the next window.
             var requestedAt = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             var key = $"{guild}-{sourceChannel}-{user}";
+            if (sourceChannel == "polbots" && !string.IsNullOrWhiteSpace(recapSourceChannelId))
+                recapService.MigrateIdentity($"{guild}-{recapSourceChannelId}-{user}", key);
             var previous = recapService.Load(key);
             var option = GetStringOption(payload, "since");
             var since = DiscordRecapService.ResolveSince(option, requestedAt, previous);
+            var pending = recapService.LoadPending(key);
             // Cached replies need no generation slot, including while another user's recap is running.
-            if (recapService.TryGetCooldownRecap(key, requestedAt, out var cached))
+            if (pending == null && recapService.TryGetCooldownRecap(key, requestedAt, out var cached))
             {
-                await RespondRecapResultAsync(payload, cached);
+                await reply.SendAsync(cached, true);
                 return;
             }
             if (!await recapGate.WaitAsync(0))
             {
-                await RespondRecapResultAsync(payload, "A recap is already being prepared. Please try again shortly.");
+                await reply.SendAsync("A recap is already being prepared. Please try again shortly; collecting its saved result won't use another generation.", true);
                 return;
             }
             gateHeld = true;
+            pending = recapService.LoadPending(key);
+            if (pending != null)
+            {
+                await DeliverPendingRecapAsync(reply, recapService, key, pending);
+                return;
+            }
+            if (!DeploymentDrain.TryBeginGeneration())
+            {
+                await reply.SendAsync("HBOx is preparing to restart. Please request a fresh recap after it returns; no generation slot was used.", true);
+                return;
+            }
+            drainHeld = true;
             var dailyLimit = participation.DailyRecapLimit(guild, user, payload["member"]);
-            if (!recapService.TryBeginRequest(key, requestedAt, dailyLimit, recapCooldownSeconds, out var rejection))
+            if (!recapService.TryBeginRequest(key, requestedAt, dailyLimit, recapCooldownSeconds, out var rejection, consumeCooldown: false))
             {
                 // A concurrent request may have finished between the cache check and taking the gate.
-                await RespondRecapResultAsync(payload,
-                    recapService.TryGetCooldownRecap(key, requestedAt, out cached) ? cached : rejection);
+                await reply.SendAsync(recapService.TryGetCooldownRecap(key, requestedAt, out var cachedAfterWait) ? cachedAfterWait : rejection, true);
                 return;
             }
-            var source = await SendRestJsonAsync($"https://discord.com/api/v10/channels/{sourceChannel}", "GET");
-            if (source?.Value<string>("guild_id") != guild)
+            await ReportProgress("Reading local episode reports for your recap...");
+            var window = await ReadLocalReportsAsync(sourceChannel, since, requestedAt);
+            if (window.PendingReports > 0)
             {
-                await RespondRecapResultAsync(payload, "Use `/recap` in the server containing the configured polbots stream.");
+                await reply.SendAsync($"{window.PendingReports} episode report(s) in that window are still being prepared. Try again shortly; no cooldown or generation allowance was used.", true);
                 return;
             }
-            var reports = await DiscordRecapService.ReadReportsAsync(sourceChannel, since, requestedAt,
-                url => SendRestJsonAsync(url, "GET"));
-            if (string.IsNullOrWhiteSpace(reports))
+            var coverageNotice = window.CoverageStartedAtUtc.HasValue && window.CoverageStartedAtUtc.Value > since
+                ? $"Local episode coverage begins <t:{window.CoverageStartedAtUtc.Value.ToUnixTimeSeconds()}:f>; earlier activity is unavailable."
+                : null;
+            if (window.Reports.Count == 0)
             {
-                await RespondRecapResultAsync(payload, "No new polbots character reports in that window.");
+                await reply.SendAsync("No completed episode reports in that window." +
+                    (coverageNotice != null ? " " + coverageNotice : !window.CoverageStartedAtUtc.HasValue ? " Local coverage begins when this channel starts playing on the updated release." : ""), true);
                 return;
             }
+            var reports = EpisodeReportArchive.RecapText(window);
             var instructions = await File.ReadAllTextAsync(DiscordRecapService.PromptPath);
+            instructions += "\nThe source below is local completed-episode reports, not character memory embeds. Use the cast emoji legend. Replays are repeated airings, not new story events. Only describe supplied coverage.";
             var input = DiscordRecapService.BuildInput(reports, since, requestedAt,
                 string.IsNullOrWhiteSpace(option) ? previous?.Bulletin : null);
-            if (!recapService.TryReserveGeneration(key, DateTimeOffset.UtcNow, dailyLimit, out rejection))
+            if (!recapService.TryBeginRequest(key, requestedAt, dailyLimit, recapCooldownSeconds, out rejection) ||
+                !recapService.TryReserveGeneration(key, DateTimeOffset.UtcNow, dailyLimit, out rejection))
             {
-                await RespondRecapResultAsync(payload, rejection);
+                await reply.SendAsync(rejection, true);
                 return;
             }
-            var generated = await GenerateRecapAsync(instructions, input);
-            var bulletin = DiscordRecapService.FormatBulletin(generated, since, requestedAt);
-            await RespondRecapResultAsync(payload, bulletin);
-            // Delivery failures must leave the user's window available for another request.
-            try { recapService.Save(key, requestedAt, bulletin); }
-            catch (Exception)
-            {
-                Debug.LogWarning("Discord recap was delivered but its checkpoint could not be saved.");
-                await RespondRecapResultAsync(payload, bulletin + "\n*Checkpoint could not be saved; the next request may repeat this window.*");
-            }
+            var generated = await GenerateRecapAsync(instructions, input, ReportProgress);
+            var bulletin = DiscordRecapService.FormatBulletin(generated, since, requestedAt, coverageNotice);
+            // Save the completed work before trying Discord: a failed/expired reply must not lose it.
+            recapService.SavePending(key, requestedAt, bulletin);
+            await DeliverPendingRecapAsync(reply, recapService, key, new DiscordRecapService.Checkpoint { Through = requestedAt, Bulletin = bulletin });
         }
-        catch (ArgumentException e) { await RespondRecapResultAsync(payload, e.Message); }
-        catch (InvalidOperationException e) { await RespondRecapResultAsync(payload, e.Message); }
+        catch (ArgumentException e) { await reply.SendAsync(e.Message, true); }
+        catch (InvalidOperationException e) { await reply.SendAsync(e.Message, true); }
         catch (Exception)
         {
             // REST exception messages may contain interaction tokens; don't log them.
-            Debug.LogWarning("Discord recap failed. Check report-channel access, the Recap prompt and LLM configuration.");
-            await RespondRecapResultAsync(payload, "Couldn't prepare your recap. Check bot access to report history, the Recap prompt and model configuration. Your checkpoint has not moved. If model generation started, that attempt still counts toward your daily limit.");
+            Debug.LogWarning("Discord recap failed. Check the local episode archive, Recap prompt and LLM configuration.");
+            await reply.SendAsync("Couldn't prepare or deliver your recap. Your checkpoint has not moved. If the bulletin finished, use `/recap` again to collect the saved result without another generation. A model attempt still counts toward your daily limit.", true);
         }
-        finally { if (gateHeld) recapGate.Release(); }
+        finally
+        {
+            if (drainHeld) DeploymentDrain.EndGeneration();
+            if (gateHeld) recapGate.Release();
+        }
     }
 
-    protected virtual Task<string> GenerateRecapAsync(string instructions, string reports) =>
-        DiscordRecapGenerator.GenerateAsync(instructions, reports);
+    protected virtual Task WaitForRecapReplyWindowAsync(CancellationToken token) => Task.Delay(TimeSpan.FromMinutes(12), token);
+
+    private static async Task DeliverPendingRecapAsync(DiscordRecapReplyWindow reply, DiscordRecapService service,
+        string key, DiscordRecapService.Checkpoint pending)
+    {
+        if (!await reply.SendAsync(pending.Bulletin, true)) return;
+        try { service.CommitPending(key, pending); }
+        catch (Exception) { Debug.LogWarning("Discord recap was delivered but its checkpoint could not be committed; the saved result is retained for retry."); }
+    }
+
+    protected virtual Task<EpisodeReportWindow> ReadLocalReportsAsync(string channel, DateTimeOffset since, DateTimeOffset through) =>
+        new EpisodeReportArchive(Path.Combine(Application.persistentDataPath, "episode-reports")).ReadWindowAsync(channel, since, through);
+
+    protected virtual Task<string> GenerateRecapAsync(string instructions, string reports, Func<string, Task> progress = null) =>
+        DiscordRecapGenerator.GenerateAsync(instructions, reports, progress);
 
     private Task RespondRecapResultAsync(JToken payload, string content)
     {
@@ -904,22 +1178,29 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
         if (slashCommandGuildIds.Length == 0)
         {
             await PutJsonAsync($"https://discord.com/api/v10/applications/{applicationId}/commands", commands);
-            Debug.Log($"Discord registered {commands.Length} global command(s); recap enabled: {!string.IsNullOrWhiteSpace(recapSourceChannelId)}.");
+            Debug.Log($"Discord registered {commands.Length} global command(s); local recap channel: {recapChannelKey}.");
             return;
         }
 
         foreach (var guildId in slashCommandGuildIds)
         {
             await PutJsonAsync($"https://discord.com/api/v10/applications/{applicationId}/guilds/{guildId}/commands", commands);
-            Debug.Log($"Discord registered {commands.Length} command(s) for guild {guildId}; recap enabled: {!string.IsNullOrWhiteSpace(recapSourceChannelId)}.");
+            Debug.Log($"Discord registered {commands.Length} command(s) for guild {guildId}; local recap channel: {recapChannelKey}.");
         }
     }
 
     private object[] BuildSlashCommandsPayload()
     {
         var commands = new List<object>();
-        if (!string.IsNullOrWhiteSpace(recapSourceChannelId))
-            commands.Add(new
+        commands.Add(new
+        {
+            name = "stream", description = "Get the stream link, or set it as an admin", type = 1,
+            options = new object[] { new { type = 3, name = "set", description = "Admin only: the stream URL", required = false, max_length = 1500 } }
+        });
+        commands.Add(new { name = "refresh", description = "Admin only: reload configs without restarting playback", type = 1 });
+        // Keep discovery consistent across show configs using this application. Missing setup
+        // is explained by the command instead of silently removing it from Discord's picker.
+        commands.Add(new
             {
                 name = "recap", description = "A private, concise polbots bulletin since your last recap", type = 1,
                 options = new object[] { new
@@ -979,13 +1260,17 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
         if (string.IsNullOrWhiteSpace(interactionId) || string.IsNullOrWhiteSpace(interactionToken))
             return;
 
+        var recap = string.Equals(interaction?["data"]?["name"]?.Value<string>(), "recap", StringComparison.OrdinalIgnoreCase);
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        if (recap) Debug.Log($"Discord recap interaction {interactionId}: sending initial response type {responseType}.");
         await PostJsonAsync(
             $"https://discord.com/api/v10/interactions/{interactionId}/{interactionToken}/callback",
             new
             {
                 type = responseType,
                 data
-            });
+            }).ConfigureAwait(false);
+        if (recap) Debug.Log($"Discord recap interaction {interactionId}: initial response accepted in {elapsed.ElapsedMilliseconds} ms.");
     }
 
     private void StartHeartbeatLoop()
@@ -1115,12 +1400,12 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
 
     private Task PinMessageAsync(string channelId, string messageId)
     {
-        return SendRestRequestAsync($"https://discord.com/api/v10/channels/{channelId}/pins/{messageId}", "PUT");
+        return SendRestRequestAsync($"https://discord.com/api/v10/channels/{channelId}/messages/pins/{messageId}", "PUT");
     }
 
     private Task UnpinMessageAsync(string channelId, string messageId)
     {
-        return SendRestRequestAsync($"https://discord.com/api/v10/channels/{channelId}/pins/{messageId}", "DELETE");
+        return SendRestRequestAsync($"https://discord.com/api/v10/channels/{channelId}/messages/pins/{messageId}", "DELETE");
     }
 
     private Task PostJsonAsync(string url, object payload)
@@ -1138,41 +1423,81 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     protected virtual async Task<JToken> SendRestJsonAsync(string url, string method, object payload = null)
     {
         const int maxAttempts = 4;
-
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        HistoryRequestWindow history = null;
+        var uri = new Uri(url);
+        if (method == "GET" && uri.AbsolutePath.StartsWith("/api/v10/channels/", StringComparison.Ordinal) &&
+            uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal))
         {
-            var request = (HttpWebRequest)WebRequest.Create(url);
-            request.Method = method;
-            request.ContentType = "application/json";
-            request.UserAgent = "HBOxDiscordBot/1.0";
-            request.Headers[HttpRequestHeader.Authorization] = $"Bot {botToken}";
-
-            if (payload != null)
+            // Pagination query parameters share one Discord route/bucket. Serialize reads
+            // for the same bot/channel, including reads from another loaded show context.
+            var key = botToken + "|" + uri.AbsolutePath;
+            lock (historyWindows)
             {
-                var bytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(payload));
-                request.ContentLength = bytes.Length;
-                using var stream = await request.GetRequestStreamAsync();
-                await stream.WriteAsync(bytes, 0, bytes.Length);
+                if (!historyWindows.TryGetValue(key, out history)) historyWindows[key] = history = new HistoryRequestWindow();
             }
-            else
-            {
-                request.ContentLength = 0;
-            }
-
-            try
-            {
-                using var response = (HttpWebResponse)await request.GetResponseAsync();
-                using var reader = new StreamReader(response.GetResponseStream());
-                var text = await reader.ReadToEndAsync();
-                return string.IsNullOrWhiteSpace(text) ? null : JToken.Parse(text);
-            }
-            catch (WebException e) when (DiscordRateLimit.TryGetRetryDelay(e, out var retryDelay) && attempt < maxAttempts)
-            {
-                Debug.LogWarning($"Discord REST rate-limited; retrying {method} in {retryDelay.TotalSeconds:0.##}s.");
-                await Task.Delay(retryDelay);
-            }
+            await history.Gate.WaitAsync().ConfigureAwait(false);
         }
-        return null;
+        try
+        {
+            for (var attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                if (history != null)
+                {
+                    var delay = history.NextRequest - DateTimeOffset.UtcNow;
+                    if (delay > TimeSpan.Zero) await Task.Delay(delay).ConfigureAwait(false);
+                }
+                var request = (HttpWebRequest)WebRequest.Create(url);
+                request.Method = method;
+                request.ContentType = "application/json";
+                request.UserAgent = "HBOxDiscordBot/1.0";
+                request.Headers[HttpRequestHeader.Authorization] = $"Bot {botToken}";
+                try
+                {
+                    if (payload != null)
+                    {
+                        var bytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(payload));
+                        request.ContentLength = bytes.Length;
+                        // Do not wait for a Unity frame between opening and uploading the callback.
+                        using var stream = await request.GetRequestStreamAsync().ConfigureAwait(false);
+                        await stream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                    }
+                    else request.ContentLength = 0;
+
+                    using var response = (HttpWebResponse)await request.GetResponseAsync().ConfigureAwait(false);
+                    if (history != null)
+                        history.NextRequest = DateTimeOffset.UtcNow + DiscordRecapService.HistoryRequestDelay(
+                            response.Headers["X-RateLimit-Remaining"], response.Headers["X-RateLimit-Reset-After"]);
+                    using var reader = new StreamReader(response.GetResponseStream());
+                    var text = await reader.ReadToEndAsync().ConfigureAwait(false);
+                    return string.IsNullOrWhiteSpace(text) ? null : JToken.Parse(text);
+                }
+                catch (WebException e) when (attempt < maxAttempts && DiscordRateLimit.TryGetRetryDelay(e, out var retryDelay))
+                {
+                    e.Response?.Dispose();
+                    Debug.LogWarning($"Discord REST rate-limited; retrying {method} in {retryDelay.TotalSeconds:0.##}s.");
+                    if (history != null) history.NextRequest = DateTimeOffset.UtcNow + retryDelay;
+                    else await Task.Delay(retryDelay).ConfigureAwait(false);
+                }
+                catch (WebException e) when (attempt < maxAttempts && (method == "GET" || method == "PATCH") &&
+                    (e.Status == WebExceptionStatus.ConnectFailure || e.Status == WebExceptionStatus.ReceiveFailure ||
+                     e.Status == WebExceptionStatus.SendFailure || e.Status == WebExceptionStatus.ConnectionClosed ||
+                     e.Status == WebExceptionStatus.SecureChannelFailure || e.Status == WebExceptionStatus.Timeout))
+                {
+                    e.Response?.Dispose();
+                    var retryDelay = TimeSpan.FromSeconds(Math.Pow(2, attempt - 1));
+                    Debug.LogWarning($"Discord REST connection failed; retrying {method} in {retryDelay.TotalSeconds:0.##}s.");
+                    await Task.Delay(retryDelay).ConfigureAwait(false);
+                }
+                catch (WebException e)
+                {
+                    if (e.Response is HttpWebResponse failed) e.Data["DiscordHttpStatus"] = (int)failed.StatusCode;
+                    e.Response?.Dispose();
+                    throw;
+                }
+            }
+            return null;
+        }
+        finally { history?.Gate.Release(); }
     }
 
     [Serializable]

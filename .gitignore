@@ -97,6 +97,9 @@ romebots.json
 spacedrivel.json
 
 # Standalone server regression harness
+!/Tests/Deployment/DeploymentTests.csproj
+!/Tests/Deployment/FakeHbox.csproj
+/Tests/Deployment/obj/
 !/Tests/Vault/VaultTests.csproj
 /Tests/Vault/obj/
 !/Tests/Server/ServerTests.csproj

@@ -45,4 +45,15 @@ public sealed class DiscordReactionVotes
             catch (Exception e) { warn?.Invoke($"Discord reaction weights could not be saved: {e.Message}"); }
         }
     }
+
+    public IReadOnlyList<string> GetUpvoters(string channelId, string messageId)
+    {
+        var prefix = $"{channelId}/{messageId}/";
+        var users = new HashSet<string>(StringComparer.Ordinal);
+        lock (sync)
+            foreach (var pair in weights)
+                if (pair.Value > 0 && pair.Key.StartsWith(prefix, StringComparison.Ordinal) && pair.Key.EndsWith("/Up", StringComparison.Ordinal))
+                    users.Add(pair.Key.Substring(prefix.Length, pair.Key.Length - prefix.Length - 3));
+        return new List<string>(users);
+    }
 }

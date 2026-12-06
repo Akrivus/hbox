@@ -71,6 +71,7 @@ public class ChatManager : MonoBehaviour
     private bool readyToPlay = false;
     private int playbackGeneration = 0;
     private DiscordPostedMessage nowPlayingDiscordMessage;
+    private Chat nowPlayingDiscordChat;
     private bool lastPlayInterrupted = false;
     private ChatNode activeNode;
     private ActorController activeActor;
@@ -176,6 +177,8 @@ public class ChatManager : MonoBehaviour
         }
     }
 
+    private EpisodePlaybackReport episodeReport;
+
     private IEnumerator Play(Chat chat)
     {
         yield return new WaitUntil(() => NowPlaying == null);
@@ -211,6 +214,7 @@ public class ChatManager : MonoBehaviour
             if (!IsPlaybackCurrent(chat, expectedKey, generation))
                 yield break;
 
+            episodeReport = EpisodeReportRuntime.Begin(chat);
             yield return PlayChat(chat, generation, expectedKey);
             if (!IsPlaybackCurrent(chat, expectedKey, generation))
                 yield break;
@@ -222,6 +226,8 @@ public class ChatManager : MonoBehaviour
         }
         finally
         {
+            EpisodeReportRuntime.Finish(episodeReport, completed && chat.IsLocked, SkipToEnd);
+            episodeReport = null;
             SkipToEnd = false;
             lastPlayInterrupted = !completed;
             ReleaseActorVoiceClips();
@@ -360,6 +366,8 @@ public class ChatManager : MonoBehaviour
             yield break;
 
         OperatorTelemetry.RecordEpisodePlaying(chat);
+        if (DiscordBotService.Instance != null)
+            _ = DiscordBotService.Instance.NotifyPremiereAsync(chat.Idea, chat.Title);
         SafeInvoke(OnChatLoaded, chat, nameof(OnChatLoaded));
 
         var chatActors = chat.Actors ?? Array.Empty<ActorContext>();
@@ -430,6 +438,7 @@ public class ChatManager : MonoBehaviour
         activeNode = node;
         activeActor = actor;
         yield return actor.Activate(node);
+        if (!SkipToEnd && IsPlaybackCurrent(chat, expectedKey, generation)) episodeReport?.Played(node);
         if (activeNode != node)
             yield break;
 
@@ -447,6 +456,7 @@ public class ChatManager : MonoBehaviour
         if (!string.IsNullOrEmpty(notes) && activeNode.Notes != notes)
             return false;
 
+        episodeReport?.Interrupt(activeNode);
         SafeInvoke(OnChatNodeInterrupted, notes, nameof(OnChatNodeInterrupted));
         activeActor?.InterruptActivation();
         activeNode.New = false;
@@ -627,6 +637,7 @@ public class ChatManager : MonoBehaviour
             if (context != staleContext)
                 staleContext.MarkForDeath();
         contexts[context.Key] = context;
+        EpisodeReportRuntime.RegisterChannel(context.Key);
         CurrentContext = context;
         InvalidatePlaybackGeneration();
         DontDestroyOnLoad(context.gameObject);
@@ -1087,6 +1098,8 @@ public class ChatManager : MonoBehaviour
         if (chat == null || StopPlaying(chat) || string.IsNullOrEmpty(chat.Title))
             return;
 
+        nowPlayingDiscordChat = chat;
+
         var streamChannel = DiscordManager.GetStreamChannel(chat.ManagerContext);
         var message = new DiscordWebhookMessage(
             "# :clapper: Now Streaming!", null, null,
@@ -1112,7 +1125,7 @@ public class ChatManager : MonoBehaviour
 
     private void RecordNowPlayingMessage(Chat chat, DiscordPostedMessage message)
     {
-        if (chat == null || message == null || StopPlaying(chat))
+        if (chat == null || message == null || nowPlayingDiscordChat != chat || StopPlaying(chat))
             return;
 
         nowPlayingDiscordMessage = message;
@@ -1121,9 +1134,13 @@ public class ChatManager : MonoBehaviour
 
     private void DeleteNowPlayingMessage(Chat chat)
     {
-        if (chat == null || nowPlayingDiscordMessage == null)
+        if (chat == null || nowPlayingDiscordChat != chat)
             return;
 
+        nowPlayingDiscordChat = null;
+        if (nowPlayingDiscordMessage == null) return;
+
+        DiscordBotService.Instance?.UnpinNowPlayingMessage(nowPlayingDiscordMessage);
         var streamChannel = DiscordManager.GetStreamChannel(chat.ManagerContext);
         DiscordManager.DeleteWebhookMessageForContext(chat.ManagerContext?.Key, streamChannel, nowPlayingDiscordMessage.id);
         nowPlayingDiscordMessage = null;

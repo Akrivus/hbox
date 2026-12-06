@@ -37,6 +37,8 @@ public sealed class PitchCandidate
     public string discordChannelId;
     public string discordChannelKey;
     public string discordBotApplicationId;
+    public bool discordPinRemoved;
+    public List<string> premiereDiscordUserIds = new List<string>();
     public string createdAtUtc;
     public string expiresAtUtc;
     public int upVotes;
@@ -91,6 +93,30 @@ public sealed class PitchCandidateStore
         lock (sync) return manifest.candidates.Any(candidate => candidate?.source?.Identity == identity);
     }
 
+    public static bool CanResumeDiscordVote(string channelId, string messageId)
+    {
+        // Consult disk, not just the in-memory store: only durable votes survive shutdown.
+        return LoadPersistedCandidates().Any(candidate => candidate.status == PitchStatus.PostedForVote &&
+            candidate.discordChannelId == channelId && candidate.discordMessageId == messageId &&
+            (string.IsNullOrWhiteSpace(candidate.expiresAtUtc) ||
+                (DateTimeOffset.TryParse(candidate.expiresAtUtc, out var expiry) && expiry > DateTimeOffset.UtcNow)));
+    }
+
+    public static void ConfirmDiscordUnpin(PitchCandidate candidate)
+    {
+        PitchCandidateStore store;
+        lock (instanceLock) instances.TryGetValue(candidate.channelKey ?? string.Empty, out store);
+        if (store == null) return;
+        lock (store.sync)
+        {
+            var saved = store.manifest.candidates.FirstOrDefault(value => value?.id == candidate.id &&
+                value.discordMessageId == candidate.discordMessageId && value.discordChannelId == candidate.discordChannelId);
+            if (saved == null || saved.discordPinRemoved) return;
+            saved.discordPinRemoved = true;
+            store.Write();
+        }
+    }
+
     public void Save(PitchCandidate candidate)
     {
         if (candidate == null || string.IsNullOrWhiteSpace(candidate.id))
@@ -108,6 +134,9 @@ public sealed class PitchCandidateStore
 
             Write();
         }
+
+        if (candidate.status != PitchStatus.PostedForVote)
+            DiscordBotService.UnpinPitchMessage(candidate);
     }
 
     public IReadOnlyList<DiscordMessageRef> GetPostedPitchMessages(string discordChannelId, string excludeMessageId = null)
@@ -180,7 +209,7 @@ public sealed class PitchCandidateStore
         }
     }
 
-    public static bool TryApplyVote(string messageId, string channelId, int upDelta, int downDelta, string source)
+    public static bool TryApplyVote(string messageId, string channelId, int upDelta, int downDelta, string source, string discordUserId = null, IEnumerable<string> knownUpvoters = null)
     {
         if (string.IsNullOrWhiteSpace(messageId))
             return false;
@@ -188,7 +217,7 @@ public sealed class PitchCandidateStore
         lock (instanceLock)
         {
             foreach (var store in instances.Values)
-                if (store.ApplyVoteByDiscordMessage(messageId, channelId, upDelta, downDelta, source))
+                if (store.ApplyVoteByDiscordMessage(messageId, channelId, upDelta, downDelta, source, discordUserId, knownUpvoters))
                     return true;
         }
 
@@ -220,10 +249,11 @@ public sealed class PitchCandidateStore
 
     public int ResolveFinishedVotes(int minimumVotes)
     {
+        List<PitchCandidate> cleanup;
+        var queued = 0;
         lock (sync)
         {
             var changed = false;
-            var queued = 0;
             var voteMinimum = Mathf.Max(0, minimumVotes);
 
             foreach (var candidate in manifest.candidates.Where(candidate => candidate != null && candidate.status == PitchStatus.PostedForVote).ToList())
@@ -241,8 +271,12 @@ public sealed class PitchCandidateStore
             if (changed)
                 Write();
 
-            return queued;
+            // Reconcile old approvals and retry failed REST requests, including after a restart.
+            cleanup = manifest.candidates.Where(candidate => candidate != null && !candidate.discordPinRemoved &&
+                candidate.status != PitchStatus.PostedForVote && !string.IsNullOrWhiteSpace(candidate.discordMessageId)).ToList();
         }
+        foreach (var candidate in cleanup) DiscordBotService.UnpinPitchMessage(candidate);
+        return queued;
     }
 
     public void QueueCandidate(PitchCandidate candidate, string eventName = "pitch_queued")
@@ -265,7 +299,7 @@ public sealed class PitchCandidateStore
         }
     }
 
-    private bool ApplyVoteByDiscordMessage(string messageId, string channelId, int upDelta, int downDelta, string source)
+    private bool ApplyVoteByDiscordMessage(string messageId, string channelId, int upDelta, int downDelta, string source, string discordUserId, IEnumerable<string> knownUpvoters)
     {
         lock (sync)
         {
@@ -275,6 +309,17 @@ public sealed class PitchCandidateStore
 
             if (candidate == null)
                 return false;
+
+            if (candidate.status == PitchStatus.PostedForVote && !IsExpired(candidate))
+            {
+                if (knownUpvoters != null) candidate.premiereDiscordUserIds = knownUpvoters.Distinct().ToList();
+                candidate.premiereDiscordUserIds = candidate.premiereDiscordUserIds ?? new List<string>();
+                if (!string.IsNullOrWhiteSpace(discordUserId) && upDelta != 0)
+                {
+                    candidate.premiereDiscordUserIds.RemoveAll(id => id == discordUserId);
+                    if (upDelta > 0) candidate.premiereDiscordUserIds.Add(discordUserId);
+                }
+            }
 
             var changed = ApplyVoteToCandidate(candidate, upDelta, downDelta, source);
             if (changed)
@@ -363,6 +408,7 @@ public sealed class PitchCandidateStore
         else generator.AddIdeaToQueue(idea);
         candidate.status = PitchStatus.QueuedAsIdea;
         candidate.queuedAtUtc = DateTime.UtcNow.ToString("O");
+        DiscordBotService.UnpinPitchMessage(candidate);
         OperatorTelemetry.RecordEvent(eventName, $"Queued pitch: {PitchCandidateText.GetTitle(candidate)}", context, context.Key);
     }
 
@@ -525,7 +571,9 @@ public static class PitchToIdeaConverter
         // Source identities contain ':'; keep those in the pitch record, not in Windows replay filenames.
         return new Idea(body.ToString(), source?.author ?? "reddit", source?.IdeaSource ?? "web", ReplaySlug(candidate.id))
         {
-            Images = source?.images ?? new List<ImageAttachment>()
+            Images = source?.images ?? new List<ImageAttachment>(),
+            PremiereApprovalId = $"{candidate.channelKey}:{candidate.id}",
+            PremiereDiscordUserIds = (candidate.premiereDiscordUserIds ?? new List<string>()).Distinct().ToList()
         };
     }
 
@@ -561,9 +609,14 @@ public static class PitchDiscordPublisher
                 var previousPitchMessages = store.GetPostedPitchMessages(posted.channel_id, posted.id);
                 candidate.discordMessageId = posted.id;
                 candidate.discordChannelId = posted.channel_id;
+                candidate.discordPinRemoved = false;
                 store.Save(candidate);
-                DiscordBotService.Instance?.PinPitchMessage(posted, previousPitchMessages);
-                DiscordBotService.Instance?.AddDefaultPitchReactions(posted);
+                if (candidate.status == PitchStatus.PostedForVote)
+                {
+                    DiscordBotService.Instance?.PinPitchMessage(posted, previousPitchMessages,
+                        () => candidate.status == PitchStatus.PostedForVote);
+                    DiscordBotService.Instance?.AddDefaultPitchReactions(posted);
+                }
             }
         });
 
@@ -603,6 +656,7 @@ public static class PitchDiscordPublisher
             : $"[{sourceTitle}]({sourceUrl})";
         var lines = new List<string>();
 
+        lines.Add("Vote thumbs-up to approve this pitch. HBOT will DM you once when its episode premieres. Remove your upvote before approval to withdraw.");
         lines.Add($"**Source**\n{sourceLabel}\n{source?.Summary()}");
         if (!string.IsNullOrWhiteSpace(pitch))
             lines.Add($"**Pitch**\n{pitch}");

@@ -29,6 +29,8 @@ public class LLM : MonoBehaviour, IConfigurable<OpenAIConfigs>
     private static readonly object requestGateSync = new object();
     private static SemaphoreSlim requestGate = new SemaphoreSlim(maxConcurrentRequests, maxConcurrentRequests);
 
+    public static bool IsConfigured { get; private set; }
+
     public void Configure(OpenAIConfigs c)
     {
         OPENAI_API_URI = c.ApiUri;
@@ -42,6 +44,7 @@ public class LLM : MonoBehaviour, IConfigurable<OpenAIConfigs>
         LlmCallTelemetry.Configure(c.PersistUsage, c.UsageLogPath, c.ModelPrices, c.Budgets);
 
         USE_EMBEDDINGS = c.UseEmbeddings;
+        IsConfigured = true;
     }
 
     private void Start()

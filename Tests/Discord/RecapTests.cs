@@ -25,10 +25,10 @@ static class RecapTests
             try { DiscordRecapService.ResolveSince(invalid, now, null); throw new Exception("Accepted bad since"); }
             catch (ArgumentException) { checks++; }
         }
-        store.Save("1-2-3", now.AddHours(-2), "earlier thread");
-        Check(new DiscordRecapService(Path.Combine(root, "discord-recaps")).Load("1-2-3").Bulletin == "earlier thread", "checkpoint survives restart");
-        Check(DiscordRecapService.ResolveSince(null, now, store.Load("1-2-3")) == now.AddHours(-2), "default resumes checkpoint");
-        Check(store.Load("1-2-4") == null, "checkpoints are per user");
+        store.Save("1-polbots-3", now.AddHours(-2), "earlier thread");
+        Check(new DiscordRecapService(Path.Combine(root, "discord-recaps")).Load("1-polbots-3").Bulletin == "earlier thread", "checkpoint survives restart");
+        Check(DiscordRecapService.ResolveSince(null, now, store.Load("1-polbots-3")) == now.AddHours(-2), "default resumes checkpoint");
+        Check(store.Load("1-polbots-4") == null, "checkpoints are per user");
 
         var source = new JArray(Report(now.AddHours(-1), "new", "<:US:123> USA"), Report(now.AddHours(-3), "older", "🇫🇷 France"),
             new JObject { ["timestamp"] = now.AddMinutes(-1).ToString("O"), ["content"] = "ordinary chat" });
@@ -45,14 +45,20 @@ static class RecapTests
             return Task.FromResult<JToken>(page2);
         });
         Check(calls == 2 && !reports.Contains("page two"), "stops at time boundary");
+        var largeReports = await DiscordRecapService.ReadReportsAsync("2", now.AddHours(-2), now,
+            _ => Task.FromResult<JToken>(new JArray(Report(now.AddHours(-1), new string('x', 60001), "Actor"))));
+        Check(largeReports.Length > 60000, "old report limit no longer blocks full-window batching");
         try
         {
             await DiscordRecapService.ReadReportsAsync("2", now.AddHours(-2), now,
-                _ => Task.FromResult<JToken>(new JArray(Report(now.AddHours(-1), new string('x', 60001), "Actor"))));
+                _ => Task.FromResult<JToken>(new JArray(Report(now.AddHours(-1), new string('x', DiscordRecapService.MaxReportChars + 1), "Actor"))));
             throw new Exception("Accepted oversized input");
         }
         catch (InvalidOperationException) { checks++; }
+        await BatchingChecks(now);
         Check(DiscordRecapService.FormatBulletin(new string('x', 5000), now.AddHours(-1), now).Length <= 1850, "Discord output bound");
+        Check(DiscordRecapService.FormatBulletin("- First beat.\n\n \n- Second beat.", now.AddHours(-1), now)
+            .EndsWith("- First beat.\n- Second beat."), "blank lines between bulletin bullets are removed");
 
         var bot = Bot();
         bot.History = source;
@@ -63,25 +69,32 @@ static class RecapTests
         Check(delivered.Method == "PATCH" && delivered.Url.EndsWith("/@original"), "edits private response, no channel send");
         Check(!delivered.Body["allowed_mentions"]["parse"].Any(), "mentions suppressed");
         Check(bot.Input.Contains("earlier thread") && bot.Input.Contains("<:US:123>"), "previous bulletin and costume reach model");
-        Check(bot.Requests.Any(request => request.Url.Contains("/channels/2/messages")) &&
-            !bot.Requests.Any(request => request.Url.Contains("/channels/9")), "command elsewhere reads configured stream, not invoking channel");
-        var deliveredAt = store.Load("1-2-3").Through;
+        Check(bot.LocalReads == 1 && !bot.Requests.Any(request => request.Method == "GET"), "command anywhere reads local archive with no Discord history requests");
+        var deliveredAt = store.Load("1-polbots-3").Through;
         Check(deliveredAt > now.AddMinutes(-1), "checkpoint advances after delivery");
         Check(bot.Requests.Count(request => request.Method == "POST") == 1, "only interaction acknowledgement posts");
         bot = Bot(); bot.History = source;
         await Command(bot, Payload("6h"));
         Check(!bot.Input.Contains("earlier thread") && bot.Input.Contains("background only):\nNone"), "explicit window excludes prior recap context");
-        deliveredAt = store.Load("1-2-3").Through;
+        deliveredAt = store.Load("1-polbots-3").Through;
         bot = Bot(); bot.History = source; bot.FailDelivery = true;
         try { await Command(bot, Payload("6h")); } catch (Exception) { }
-        Check(store.Load("1-2-3").Through == deliveredAt, "failed delivery keeps checkpoint");
+        Check(store.Load("1-polbots-3").Through == deliveredAt, "failed delivery keeps checkpoint");
+        var undelivered = store.LoadPending("1-polbots-3");
+        Check(undelivered != null, "failed delivery preserves completed bulletin on disk");
         bot = Bot(); bot.History = source; bot.FailGeneration = true;
         await Command(bot, Payload("6h"));
-        Check(store.Load("1-2-3").Through == deliveredAt, "failed generation keeps checkpoint");
+        Check(bot.Input == null && !bot.Requests.Any(request => request.Method == "GET") &&
+            store.Load("1-polbots-3").Through == undelivered.Through && store.LoadPending("1-polbots-3") == null,
+            "retry collects saved bulletin without history/model calls and commits only after delivery");
+        deliveredAt = store.Load("1-polbots-3").Through;
+        bot = Bot(); bot.History = source; bot.FailGeneration = true;
+        await Command(bot, Payload("6h"));
+        Check(store.Load("1-polbots-3").Through == deliveredAt, "failed generation keeps checkpoint");
         bot = Bot(); await Command(bot, Payload("invalid"));
         Check(!bot.Requests.Any(request => request.Method == "GET"), "invalid window avoids history/model work");
         bot = Bot(); await Command(bot, Payload());
-        Check(bot.Input == null && store.Load("1-2-3").Through == deliveredAt, "empty history needs no model or cursor advance");
+        Check(bot.Input == null && store.Load("1-polbots-3").Through == deliveredAt, "empty history needs no model or cursor advance");
         bot = Bot(); var directMessage = Payload(); directMessage.Remove("guild_id");
         await Command(bot, directMessage);
         Check(bot.Requests.Count == 1 && bot.Requests[0].Body["data"].Value<int>("flags") == 64, "server-only validation stays private");
@@ -98,13 +111,23 @@ static class RecapTests
         Check(schema.Any(command => command.Value<string>("name") == "recap"), "recap command registered");
         bot.Configure(new DiscordConfigs());
         schema = JArray.FromObject(typeof(DiscordBotService).GetMethod("BuildSlashCommandsPayload", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(bot, null));
-        Check(!schema.Any(command => command.Value<string>("name") == "recap"), "unconfigured recap stays disabled");
+        Check(schema.Any(command => command.Value<string>("name") == "recap"), "missing source config cannot silently unregister recap");
+        bot.Requests.Clear();
+        await Command(bot, Payload());
+        Check(bot.LocalReads > 0 && !bot.Requests.Any(request => request.Method == "GET"),
+            "default recap reads local reports without a Discord source channel setting");
+        var queued = Bot(new DiscordConfigs()); queued.PendingReports = 2;
+        var queuedPayload = Payload("24h"); queuedPayload["member"]["user"]["id"] = "765";
+        await Command(queued, queuedPayload);
+        Check(queued.Input == null && queued.Requests.Last().Body.Value<string>("content").Contains("still being prepared") &&
+            !File.Exists(Path.Combine(root, "discord-recaps", "1-polbots-765.json.usage")), "pending reports use no cooldown or model quota");
+        await EpisodeReportTests.Run(root);
         UsageChecks(store, now);
         bot = Bot(new DiscordConfigs()); bot.History = source;
         var limitedUser = Payload("6h"); limitedUser["member"]["user"]["id"] = "44";
         await Command(bot, limitedUser);
-        var saved = store.Load("1-2-44");
-        var usagePath = Path.Combine(root, "discord-recaps", "1-2-44.json.usage");
+        var saved = store.Load("1-polbots-44");
+        var usagePath = Path.Combine(root, "discord-recaps", "1-polbots-44.json.usage");
         var savedUsage = File.ReadAllText(usagePath);
         var retry = Bot(new DiscordConfigs { DefaultDailyRecapLimit = 1 }); retry.History = source;
         limitedUser["channel_id"] = "9";
@@ -112,10 +135,10 @@ static class RecapTests
         Check(retry.Input == null && !retry.Requests.Any(request => request.Method == "GET") &&
             retry.Requests.Last().Body.Value<string>("content").StartsWith(saved.Bulletin) &&
             retry.Requests.Last().Body.Value<string>("content").Contains("Saved recap"), "cooldown returns saved recap across restart and invocation channels, even at daily limit; no history/model calls");
-        Check(store.Load("1-2-44").Through == saved.Through && File.ReadAllText(usagePath) == savedUsage,
+        Check(store.Load("1-polbots-44").Through == saved.Through && File.ReadAllText(usagePath) == savedUsage,
             "cache hit changes neither checkpoint, daily quota nor cooldown");
-        Check(!store.TryGetCooldownRecap("1-2-44", DateTimeOffset.UtcNow.AddMinutes(6), out _), "expired cooldown no longer serves cache");
-        Check(!store.TryGetCooldownRecap("1-2-47", DateTimeOffset.UtcNow, out _), "cache is private per user");
+        Check(!store.TryGetCooldownRecap("1-polbots-44", DateTimeOffset.UtcNow.AddMinutes(6), out _), "expired cooldown no longer serves cache");
+        Check(!store.TryGetCooldownRecap("1-polbots-47", DateTimeOffset.UtcNow, out _), "cache is private per user");
         var holder = Bot(); holder.History = source; holder.Hold = new TaskCompletionSource<bool>();
         var holderPayload = Payload("6h"); holderPayload["member"]["user"]["id"] = "46";
         var held = Command(holder, holderPayload);
@@ -140,6 +163,56 @@ static class RecapTests
         await Dispatch(registration, "RESUMED", new JObject());
         Check(registration.Registrations.Count == 2 && registration.Registrations[1].Commands.Any(command => command.Value<string>("name") == "recap"),
             "resumed gateway session refreshes recap registration");
+        registration.Configure(new DiscordConfigs { ApplicationId = "20", BotToken = "test", SlashCommandGuildIds = new[] { "1" } });
+        await Dispatch(registration, "RESUMED", new JObject());
+        Check(registration.Registrations.Last().Commands.Any(command => command.Value<string>("name") == "recap"),
+            "another show config without recap source preserves recap registration");
+        bot = Bot(); bot.History = source; bot.Hold = new TaskCompletionSource<bool>();
+        var gatewayPayload = Payload("6h"); gatewayPayload["member"]["user"]["id"] = "88";
+        var pendingInteraction = Dispatch(bot, "INTERACTION_CREATE", gatewayPayload);
+        Check(!pendingInteraction.IsCompleted && bot.Requests[0].Body.Value<int>("type") == 5 &&
+            bot.Requests[0].Body["data"].Value<int>("flags") == 64,
+            "full gateway path defers privately while slow generation is still running");
+        bot.Hold.SetResult(true); await pendingInteraction;
+        bot = Bot(); bot.FailAcknowledgment = true;
+        var warningCount = UnityEngine.Debug.Warnings.Count;
+        await Dispatch(bot, "INTERACTION_CREATE", gatewayPayload);
+        Check(bot.Input == null && bot.Requests.Count == 1 && UnityEngine.Debug.Warnings.Count == warningCount + 1,
+            "failed initial acknowledgment is observed and stops history/model work");
+        Check(!UnityEngine.Debug.Warnings.Last().Contains("secret-in-error-message"), "callback failure logs never expose exception URLs or tokens");
+        bot = Bot(); bot.History = source; bot.FailProgress = true;
+        gatewayPayload["member"]["user"]["id"] = "89";
+        await Dispatch(bot, "INTERACTION_CREATE", gatewayPayload);
+        Check(bot.Input != null && bot.Requests.Last().Body.Value<string>("content").StartsWith("**polbots bulletin**") &&
+            store.Load("1-polbots-89") != null, $"failed interim progress edit does not prevent final delivery or checkpoint save (generated={bot.Input != null}, last={bot.Requests.Last().Body.Value<string>("content")}, warning={UnityEngine.Debug.Warnings.LastOrDefault()})");
+        await ReplyWindowChecks();
+        bot = Bot(); bot.History = source; bot.Hold = new TaskCompletionSource<bool>(); bot.ReplyExpiry = new TaskCompletionSource<bool>();
+        gatewayPayload["member"]["user"]["id"] = "90";
+        var lateJob = Dispatch(bot, "INTERACTION_CREATE", gatewayPayload);
+        bot.ReplyExpiry.SetResult(true);
+        await bot.ReplyNotice.Task;
+        bot.Hold.SetResult(true); await lateJob;
+        Check(store.LoadPending("1-polbots-90") != null && store.Load("1-polbots-90") == null &&
+            bot.Requests.Last().Body.Value<string>("content").StartsWith("Your recap is still processing"),
+            "work outlasting reply window saves result without an expired final edit or checkpoint advance");
+        var lateUsagePath = Path.Combine(root, "discord-recaps", "1-polbots-90.json.usage");
+        var lateUsage = File.ReadAllText(lateUsagePath);
+        bot = Bot(new DiscordConfigs { DefaultDailyRecapLimit = 0 });
+        await Dispatch(bot, "INTERACTION_CREATE", gatewayPayload);
+        Check(bot.Input == null && !bot.Requests.Any(request => request.Method == "GET") &&
+            store.LoadPending("1-polbots-90") == null && store.Load("1-polbots-90") != null && File.ReadAllText(lateUsagePath) == lateUsage,
+            "completed late recap survives bot restart and can be collected even at quota without another charge");
+        Check(DeploymentDrain.ActiveGenerations == 0, "finished, failed and late recap paths release deployment drain enrollment");
+        DeploymentDrain.IsDraining = true;
+        try
+        {
+            bot = Bot(); gatewayPayload["member"]["user"]["id"] = "91";
+            await Dispatch(bot, "INTERACTION_CREATE", gatewayPayload);
+            Check(bot.Input == null && !bot.Requests.Any(request => request.Method == "GET") &&
+                bot.Requests.Last().Body.Value<string>("content").Contains("preparing to restart"),
+                "deployment drain prevents new recap work without using model or history");
+        }
+        finally { DeploymentDrain.IsDraining = false; }
         Console.WriteLine($"{checks} recap regression checks passed.");
     }
 
@@ -170,11 +243,118 @@ static class RecapTests
             store.TryReserveGeneration("7-8-13", midnight.AddMinutes(5), 1, out _), "new Phoenix day restores quota");
     }
 
+    private static async Task ReplyWindowChecks()
+    {
+        Check(DiscordRecapService.HistoryRequestDelay("0", "5") >= TimeSpan.FromSeconds(5), "exhausted history bucket waits for reset");
+        Check(DiscordRecapService.HistoryRequestDelay("9", "5") >= TimeSpan.FromSeconds(0.5), "history reads are spread across remaining bucket allowance");
+        Check(DiscordRecapService.HistoryRequestDelay(null, null) == TimeSpan.Zero &&
+            DiscordRecapService.HistoryRequestDelay("0", "NaN") == TimeSpan.Zero, "missing or invalid rate headers do not cause invalid waits");
+        var edits = new List<string>();
+        var expire = new TaskCompletionSource<bool>();
+        using (var reply = new DiscordRecapReplyWindow(message => { edits.Add(message); return Task.CompletedTask; },
+            token => expire.Task, () => throw new Exception("Unexpected reply failure")))
+        {
+            var monitoring = reply.MonitorAsync();
+            await reply.SendAsync("batch progress");
+            expire.SetResult(true); await monitoring;
+            Check(!await reply.SendAsync("late final", true) && edits.Count == 2 && edits.Last().Contains("save the completed bulletin"),
+                "reply window closes with collection instructions and refuses late edits");
+        }
+        edits.Clear();
+        using (var reply = new DiscordRecapReplyWindow(message => { edits.Add(message); return Task.CompletedTask; },
+            token => Task.Delay(System.Threading.Timeout.Infinite, token), () => throw new Exception("Unexpected reply failure")))
+        {
+            var monitoring = reply.MonitorAsync();
+            Check(await reply.SendAsync("finished bulletin", true), "completed bulletin delivered while reply is valid");
+            await monitoring;
+            Check(edits.Count == 1, "completion cancels later timeout notice");
+        }
+    }
+
+    private static async Task BatchingChecks(DateTimeOffset now)
+    {
+        var emojiText = new string('x', 47999) + "😀" + new string('y', 48000);
+        var chunks = DiscordRecapService.SplitBatches(emojiText, DiscordRecapService.BatchInputChars);
+        Check(string.Concat(chunks) == emojiText && chunks.All(chunk => chunk.Length <= DiscordRecapService.BatchInputChars &&
+            !char.IsHighSurrogate(chunk[chunk.Length - 1]) && !char.IsLowSurrogate(chunk[0])), "batch split preserves every character and emoji without exceeding size");
+        var calls = new List<(string Instructions, string Input)>();
+        var shortInput = DiscordRecapService.BuildInput("a report", now.AddDays(-1), now, "earlier bulletin");
+        var output = await DiscordRecapService.GenerateBatchedAsync("FINAL PROMPT", shortInput, (instructions, input) =>
+        {
+            calls.Add((instructions, input)); return Task.FromResult("short bulletin");
+        });
+        Check(output == "short bulletin" && calls.Count == 1 && calls[0].Input == shortInput && calls[0].Instructions == "FINAL PROMPT",
+            "small windows keep original single-call generation");
+        var records = new[] { "EARLY", "MIDDLE", "LATE" }.Select(label =>
+            $"[{now:O}] <:actor:123> Actor\n{label}\n" + new string('x', 40000));
+        var raw = string.Join("\n\n", records);
+        var inputWindow = DiscordRecapService.BuildInput(raw, now.AddDays(-1), now, "earlier bulletin");
+        calls.Clear();
+        var stages = new List<string>();
+        output = await DiscordRecapService.GenerateBatchedAsync("FINAL PROMPT", inputWindow, (instructions, input) =>
+        {
+            calls.Add((instructions, input));
+            if (instructions.StartsWith("FINAL PROMPT"))
+            {
+                Check(new[] { "EARLY", "MIDDLE", "LATE" }.All(input.Contains), "final synthesis receives early, middle and late developments");
+                return Task.FromResult("full day bulletin");
+            }
+            return Task.FromResult(string.Join("; ", new[] { "EARLY", "MIDDLE", "LATE" }.Where(input.Contains)) + " <:actor:123> Actor");
+        }, stage => { stages.Add(stage); return Task.CompletedTask; });
+        Check(stages.Count == 4 && stages[0].Contains("batch 1/3") && stages[2].Contains("batch 3/3") &&
+            stages.Last().Contains("final"), "progress reports each batch and final synthesis in order");
+        Check(output == "full day bulletin" && calls.Count == 4 && calls.All(call => call.Input.Length <= DiscordRecapService.BatchInputChars),
+            "large window batches into bounded calls plus one final bulletin");
+        Check(calls.All(call => call.Input.Contains("earlier bulletin") && call.Input.Contains(now.AddDays(-1).ToString("O"))),
+            "all batches and final synthesis keep original window and prior context");
+        Check(calls.Take(calls.Count - 1).All(call => call.Input.Contains("<:actor:123>")), "source emoji identity reaches each batch");
+        calls.Clear();
+        await DiscordRecapService.GenerateBatchedAsync("FINAL PROMPT",
+            DiscordRecapService.BuildInput(new string('x', 500000), now.AddDays(-1), now, null), (instructions, input) =>
+        {
+            calls.Add((instructions, input)); return Task.FromResult(instructions.StartsWith("FINAL PROMPT") ? "final" : new string('s', 5900));
+        });
+        Check(calls.Any(call => call.Input.Contains("reduction pass 2")) && calls.All(call => call.Input.Length <= DiscordRecapService.BatchInputChars),
+            "many batch summaries are recursively reduced before final synthesis");
+        calls.Clear();
+        output = await DiscordRecapService.GenerateBatchedAsync("FINAL PROMPT",
+            DiscordRecapService.BuildInput(new string('x', 200000), now.AddDays(-1), now, null), (instructions, input) =>
+        {
+            calls.Add((instructions, input));
+            return Task.FromResult(instructions.StartsWith("FINAL PROMPT") ? "completed bulletin" : new string('n', 20904));
+        });
+        Check(output == "completed bulletin" && calls.Any(call => call.Input.Contains("reduction pass 2")) &&
+            calls.All(call => call.Input.Length <= DiscordRecapService.BatchInputChars),
+            "live 20904-character batch responses are reduced again instead of rejected by the old 6000-character guard");
+        var attempts = 0;
+        try
+        {
+            await DiscordRecapService.GenerateBatchedAsync("FINAL PROMPT", inputWindow, (instructions, input) =>
+            { attempts++; return Task.FromResult(""); });
+            throw new Exception("Accepted empty batch summary");
+        }
+        catch (InvalidOperationException) { Check(attempts == 1, "failed batch aborts without partial synthesis"); }
+        attempts = 0;
+        stages.Clear();
+        var fetched = await DiscordRecapService.ReadReportsAsync("2", now.AddDays(-1), now, url =>
+        {
+            attempts++;
+            if (attempts == 51) return Task.FromResult<JToken>(new JArray(Report(now.AddHours(-23), "oldest covered report", "Actor", "1")));
+            return Task.FromResult<JToken>(new JArray(Enumerable.Range(0, 100).Select(i => new JObject
+            {
+                ["id"] = (100000 - attempts * 100 - i).ToString(), ["timestamp"] = now.AddHours(-1).ToString("O"), ["content"] = "ordinary dialogue"
+            })));
+        }, stage => { stages.Add(stage); return Task.CompletedTask; });
+        Check(attempts == 51 && fetched.Contains("oldest covered report"), "24-hour scan continues beyond old 5000-message ceiling");
+        Check(stages.Count == 11 && stages.Last().Contains("5,001") && stages.Last().Contains("1 character"),
+            "history progress is throttled and reports scan/report counts");
+    }
+
     private static RecapBot Bot(DiscordConfigs config = null)
     {
         config = config ?? new DiscordConfigs { RecapCooldownSeconds = 0, DefaultDailyRecapLimit = 100,
             BoosterDailyRecapLimit = 100, AdminDailyRecapLimit = 100 };
-        config.RecapSourceChannelId = "2";
+        config.SlashCommandGuildIds = new[] { "1" };
         var bot = new RecapBot(); bot.Configure(config); return bot;
     }
     private static JObject Payload(string since = null)
@@ -209,9 +389,29 @@ sealed class RecapBot : DiscordBotService
 {
     public List<(string Url, string Method, JObject Body)> Requests = new List<(string, string, JObject)>();
     public JArray History = new JArray();
+    public int LocalReads;
+    public int PendingReports;
     public string Input;
-    public bool FailDelivery, FailGeneration;
+    protected override Task<EpisodeReportWindow> ReadLocalReportsAsync(string channel, DateTimeOffset since, DateTimeOffset through)
+    {
+        LocalReads++;
+        var window = new EpisodeReportWindow { CoverageStartedAtUtc = since, PendingReports = PendingReports };
+        foreach (var message in History)
+        foreach (var embed in message["embeds"] ?? new JArray())
+            window.Reports.Add(new AiredEpisodeReport {
+                Report = new EpisodeReport { Summary = embed.Value<string>("description"),
+                    Cast = new List<EpisodeReportActor> { new EpisodeReportActor { Name = embed.Value<string>("title"), Costume = "<:US:123>" } } },
+                Airings = new List<EpisodeReportAiring> { new EpisodeReportAiring { CompletedAtUtc = since.AddMinutes(1) } }
+            });
+        return Task.FromResult(window);
+    }
+
+    public bool FailDelivery, FailGeneration, FailAcknowledgment, FailProgress;
     public TaskCompletionSource<bool> Hold;
+    public TaskCompletionSource<bool> ReplyExpiry;
+    public TaskCompletionSource<bool> ReplyNotice = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    protected override Task WaitForRecapReplyWindowAsync(System.Threading.CancellationToken token) =>
+        ReplyExpiry?.Task ?? base.WaitForRecapReplyWindowAsync(token);
     protected override Task<JToken> SendRestJsonAsync(string url, string method, object payload = null)
     {
         Requests.Add((url, method, payload == null ? new JObject() : JObject.FromObject(payload)));
@@ -221,10 +421,15 @@ sealed class RecapBot : DiscordBotService
     protected override Task SendRestRequestAsync(string url, string method, object payload = null)
     {
         Requests.Add((url, method, JObject.FromObject(payload)));
+        if (FailAcknowledgment && method == "POST") throw new IOException("secret-in-error-message");
+        if (FailProgress && method == "PATCH" && JObject.FromObject(payload).Value<string>("content").StartsWith("Reading"))
+            throw new IOException("Test progress edit failure");
         if (FailDelivery && method == "PATCH") throw new IOException("Test delivery failure");
+        if (method == "PATCH" && JObject.FromObject(payload).Value<string>("content").StartsWith("Your recap is still processing"))
+            ReplyNotice.TrySetResult(true);
         return Task.CompletedTask;
     }
-    protected override async Task<string> GenerateRecapAsync(string instructions, string reports)
+    protected override async Task<string> GenerateRecapAsync(string instructions, string reports, Func<string, Task> progress = null)
     {
         Input = reports;
         if (Hold != null) await Hold.Task;

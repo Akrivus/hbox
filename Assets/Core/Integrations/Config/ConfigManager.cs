@@ -9,6 +9,20 @@ using UnityEngine;
 
 public class ConfigManager : MonoBehaviour
 {
+    private static readonly HashSet<ConfigManager> liveManagers = new HashSet<ConfigManager>();
+    private void Awake() => liveManagers.Add(this);
+    private void OnDestroy() => liveManagers.Remove(this);
+
+    public static int ReloadAll()
+    {
+        var count = 0;
+        foreach (var manager in new List<ConfigManager>(liveManagers))
+        {
+            manager.LoadConfigs();
+            count++;
+        }
+        return count;
+    }
     public string SharedConfigPath = "hbox.json";
     public string ConfigPath = "config.json";
 
@@ -66,6 +80,8 @@ public class ConfigManager : MonoBehaviour
         if (j == null)
             return;
 
+        var loaded = new List<object>();
+        var types = new Dictionary<object, string>();
         foreach (var i in j)
         {
             var type = i["Type"]?.Value<string>();
@@ -74,11 +90,14 @@ public class ConfigManager : MonoBehaviour
             if (!handlers.ContainsKey(type))
                 continue;
             var obj = JsonConvert.DeserializeObject(i.ToString(), casters[type]);
-            foreach (var handler in handlers[type])
-                handler(obj);
-            configs.Add(obj);
-            configTypes[obj] = type;
+            loaded.Add(obj);
+            types[obj] = type;
         }
+        // Replace cached settings so newly registered handlers never replay stale reloads.
+        configs = loaded;
+        configTypes = types;
+        foreach (var obj in loaded)
+            foreach (var handler in handlers[types[obj]].ToArray()) handler(obj);
     }
 
     private JArray LoadMergedConfigArray()

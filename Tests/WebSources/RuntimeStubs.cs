@@ -143,19 +143,25 @@ public class DiscordPostedMessage { public string id, channel_id; }
 public static class DiscordManager
 {
     public static int Posted;
+    public static bool DelayPost;
+    public static Action<DiscordPostedMessage> PendingPost;
     public static string GetStreamChannel(ChatManagerContext context) => "#stream";
     public static void DeleteWebhookMessageForContext(string context, string channel, string id) { }
     public static void PutInQueueForContext(string context, string channel, DiscordWebhookMessage message, Action<DiscordPostedMessage> callback)
     {
         Posted++;
-        callback(new DiscordPostedMessage { id = "message-" + Posted, channel_id = "channel" });
+        if (DelayPost) PendingPost = callback;
+        else callback(new DiscordPostedMessage { id = "message-" + Posted, channel_id = "channel" });
     }
 }
 public class DiscordBotService
 {
+    public static readonly List<string> Unpinned = new List<string>();
+    public static void UnpinPitchMessage(PitchCandidate candidate) { if (!string.IsNullOrWhiteSpace(candidate.discordMessageId)) Unpinned.Add(candidate.discordMessageId); }
     public static void DeleteBotPitchMessage(PitchCandidate candidate) { DeletedSubmissions++; }
     public static int DeletedSubmissions;
     public static DiscordBotService Instance;
-    public void PinPitchMessage(DiscordPostedMessage posted, IReadOnlyList<DiscordMessageRef> previous) { }
+    public static int Pins;
+    public void PinPitchMessage(DiscordPostedMessage posted, IReadOnlyList<DiscordMessageRef> previous, Func<bool> shouldPin = null) { if (shouldPin?.Invoke() != false) Pins++; }
     public void AddDefaultPitchReactions(DiscordPostedMessage posted) { }
 }

@@ -30,6 +30,8 @@ static class Tests
                 Check(events.OfType<JObject>().Any(item => PolymarketSource.ParseEvent(item, new PolymarketConfigs(), DateTime.UtcNow) != null), "live Gamma response parses eligible market");
             }
             VotingAndCompatibility(document);
+            PinRecovery(document);
+            PremiereVoting(document);
             await Batching(document);
             Console.WriteLine($"Web source tests passed: {checks} checks (image discovery/context/replays, parsing, schedules, legacy persistence, voting, batching and reloads).");
         }
@@ -167,6 +169,7 @@ static class Tests
         var migratedHistory = File.ReadAllText($"discord-submissions-{context.Generator.slug}.json");
         Check(migratedHistory.Contains("legacy-rejected") && migratedHistory.Contains("canonical-rejected") && migratedHistory.Contains("discord:submission-1"), "new submission history preserves both histories plus current message");
         var candidate = PitchCandidateStore.GetPitchStatus(context.Key).Single();
+        Check(PitchCandidateStore.CanResumeDiscordVote(candidate.discordChannelId, candidate.discordMessageId), "posted pitch vote is durable and can retain its pin across restart");
         Check(DiscordManager.Posted == before + 1 && context.Generator.Ideas.Count == 0 && candidate.status == PitchStatus.PostedForVote, "submissions publish through evaluator/voting gate, never directly queue");
         Check(candidate.minimumVotesToQueue == 2 && candidate.approvalScore == 2 && candidate.id == "discord:submission-1", "submission thresholds and stable message identity persist");
         Check(candidate.source.images.Single().Analysis.Contains("screenshot") && !candidate.source.Summary().Contains("karma") && PitchDiscordPublisher.BuildEmbed(candidate).Author.URL == "https://discord.com", "Discord source branding and image context survive pitch");
@@ -181,6 +184,7 @@ static class Tests
         Check(restarted.Generator.Ideas.Count == 0, "submission waits for configured voting threshold");
         PitchCandidateStore.ApplyVote(restarted.Key, candidate.id, 1, 0, "test");
         Check(restarted.Generator.Ideas.Count == 1 && restarted.Generator.Ideas[0].Images.Single().DataBase64 == image.DataBase64 && restarted.Generator.Ideas[0].Source == "discord", "winning submission queues an attributed Idea with images");
+        Check(DiscordBotService.Unpinned.Contains(candidate.discordMessageId) && !PitchCandidateStore.CanResumeDiscordVote(candidate.discordChannelId, candidate.discordMessageId), "approved pitch unpins immediately and is no longer resumable");
         source = JObject.FromObject(source).ToObject<WebSourceDocument>(); source.id = "rejected"; LLM.Reject = true;
         await service.SubmitAsync(source, settings, () => true);
         calls = LLM.CandidateCalls;
@@ -384,10 +388,84 @@ static class Tests
 
         var expired = PitchCandidateFactory.FromText("Title: Expired", document, "test-generator", "#stream", 180);
         expired.id = "expired-policy"; expired.status = PitchStatus.PostedForVote;
+        expired.discordChannelId = "expired-channel"; expired.discordMessageId = "expired-poll";
         expired.minimumVotesToQueue = 3; expired.approvalScore = 1;
         expired.upVotes = 2; expired.expiresAtUtc = DateTime.UtcNow.AddMinutes(-1).ToString("O");
         store.Save(expired); store.ResolveFinishedVotes(0);
         Check(expired.status == PitchStatus.Expired, "expiration uses per-pitch vote minimum");
+        Check(DiscordBotService.Unpinned.Contains("expired-poll") && !PitchCandidateStore.CanResumeDiscordVote("expired-channel", "expired-poll"), "timed-out pitch is unpinned and cannot resume");
+
+        var rejected = PitchCandidateFactory.FromText("Title: Rejected", document, "test-generator", "#stream", 180);
+        rejected.id = "rejected-policy"; rejected.status = PitchStatus.PostedForVote;
+        rejected.discordChannelId = "rejected-channel"; rejected.discordMessageId = "rejected-poll";
+        rejected.downVotes = 2; rejected.expiresAtUtc = DateTime.UtcNow.AddMinutes(-1).ToString("O");
+        store.Save(rejected); store.ResolveFinishedVotes(1);
+        Check(rejected.status == PitchStatus.Rejected && DiscordBotService.Unpinned.Contains("rejected-poll"), "rejected pitch unpins when its vote resolves");
+    }
+
+    static void PinRecovery(WebSourceDocument document)
+    {
+        var context = Context();
+        var store = PitchCandidateStore.GetOrCreate(context, context.Generator);
+        var candidate = PitchCandidateFactory.FromText("Title: Delayed card", document, "test-generator", "#stream", 180);
+        DiscordBotService.Instance = new DiscordBotService();
+        var pins = DiscordBotService.Pins;
+        DiscordManager.DelayPost = true;
+        PitchDiscordPublisher.Publish(candidate, store, context);
+        store.QueueCandidate(candidate); // Operator approval beats the webhook response.
+        DiscordManager.DelayPost = false;
+        DiscordManager.PendingPost(new DiscordPostedMessage { channel_id = "pin-tests", id = "delayed-card" });
+        Check(candidate.status == PitchStatus.QueuedAsIdea && DiscordBotService.Pins == pins &&
+            DiscordBotService.Unpinned.Contains("delayed-card"), "late webhook callback does not repin an approved pitch");
+
+        var restarted = Context(context.Key);
+        store = PitchCandidateStore.GetOrCreate(restarted, restarted.Generator);
+        var before = DiscordBotService.Unpinned.Count;
+        store.ResolveFinishedVotes(1);
+        Check(DiscordBotService.Unpinned.Count == before + 1, "startup sweep retries unconfirmed approval cleanup from disk");
+        var restored = PitchCandidateStore.GetPitchStatus(context.Key).Single(value => value.id == candidate.id);
+        PitchCandidateStore.ConfirmDiscordUnpin(restored);
+        restarted = Context(context.Key);
+        store = PitchCandidateStore.GetOrCreate(restarted, restarted.Generator);
+        before = DiscordBotService.Unpinned.Count;
+        store.ResolveFinishedVotes(1);
+        Check(DiscordBotService.Unpinned.Count == before && PitchCandidateStore.GetPitchStatus(context.Key).Single().discordPinRemoved,
+            "successful cleanup is persisted and does not retry after restart");
+
+        var active = PitchCandidateFactory.FromText("Title: Still voting", document, "test-generator", "#stream", 180);
+        active.id = "active-pin-test"; active.discordChannelId = "pin-tests"; active.discordMessageId = "active-card";
+        active.status = PitchStatus.PostedForVote;
+        store.Save(active); store.ResolveFinishedVotes(1);
+        Check(!DiscordBotService.Unpinned.Contains("active-card"), "reconciliation preserves active pitch pins");
+    }
+
+    static void PremiereVoting(WebSourceDocument document)
+    {
+        var context = Context();
+        var store = PitchCandidateStore.GetOrCreate(context, context.Generator);
+        var pitch = PitchCandidateFactory.FromText("Title: Premiere", document, "test-generator", "#stream", 180);
+        pitch.id = "premiere-voters"; pitch.discordMessageId = "premiere-poll"; pitch.discordChannelId = "premiere-channel";
+        pitch.status = PitchStatus.PostedForVote; pitch.minimumVotesToQueue = 3; pitch.approvalScore = 3;
+        store.Save(pitch);
+        PitchCandidateStore.TryApplyVote("premiere-poll", "premiere-channel", 1, 0, "test", "removed-voter");
+        PitchCandidateStore.TryApplyVote("premiere-poll", "premiere-channel", -1, 0, "test", "removed-voter");
+        PitchCandidateStore.TryApplyVote("premiere-poll", "premiere-channel", 2, 0, "test", "booster");
+        var restarted = Context(context.Key);
+        PitchCandidateStore.GetOrCreate(restarted, restarted.Generator);
+        PitchCandidateStore.TryApplyVote("premiere-poll", "premiere-channel", 1, 0, "test", "deciding-voter");
+        var idea = restarted.Generator.Ideas.Single();
+        Check(idea.PremiereDiscordUserIds.OrderBy(id => id).SequenceEqual(new[] { "booster", "deciding-voter" }),
+            "premiere recipients survive restart, include the deciding voter, exclude removed upvotes, and count weighted voters once");
+        Check(idea.PremiereApprovalId == context.Key + ":premiere-voters", "premiere deduplication identifies the approval across generation and replay");
+        PitchCandidateStore.TryApplyVote("premiere-poll", "premiere-channel", 1, 0, "test", "late-voter");
+        Check(!idea.PremiereDiscordUserIds.Contains("late-voter"), "post-approval reactions do not change notification recipients");
+        pitch = PitchCandidateFactory.FromText("Title: Existing votes", document, "test-generator", "#stream", 180);
+        pitch.id = "legacy-premiere"; pitch.discordMessageId = "legacy-premiere-poll"; pitch.discordChannelId = "premiere-channel";
+        pitch.status = PitchStatus.PostedForVote; pitch.minimumVotesToQueue = 3; pitch.approvalScore = 3; pitch.upVotes = 2;
+        PitchCandidateStore.GetOrCreate(restarted, restarted.Generator).Save(pitch);
+        PitchCandidateStore.TryApplyVote(pitch.discordMessageId, pitch.discordChannelId, 1, 0, "test", "deciding", new[] { "legacy-voter" });
+        Check(restarted.Generator.Ideas.Last().PremiereDiscordUserIds.OrderBy(id => id).SequenceEqual(new[] { "deciding", "legacy-voter" }),
+            "existing ledger voters are included when an older active pitch wins approval");
     }
 
     static async Task Batching(WebSourceDocument document)

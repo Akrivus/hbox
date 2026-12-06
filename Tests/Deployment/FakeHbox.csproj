@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>HBOX</AssemblyName>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <OutputPath>../../Temp/DeploymentTests/Fake/</OutputPath>
+  </PropertyGroup>
+  <ItemGroup><Compile Include="FakeHbox.cs" /></ItemGroup>
+</Project>

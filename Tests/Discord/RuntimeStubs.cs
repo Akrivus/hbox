@@ -5,10 +5,21 @@ using System.Threading;
 using System.Threading.Tasks;
 namespace UnityEngine
 {
-    public class MonoBehaviour { }
+    public class MonoBehaviour { public void StartCoroutine(System.Collections.IEnumerator routine) { } }
+    public class WaitForEndOfFrame { }
     public static class Mathf { public static int Max(int a, int b) => Math.Max(a, b); }
-    public static class Debug { public static void Log(string message) { } public static void LogWarning(string message) { } }
-    public static class Application { public static string persistentDataPath; }
+    public static class Debug
+    {
+        public static readonly System.Collections.Generic.List<string> Warnings = new System.Collections.Generic.List<string>();
+        public static void Log(string message) { }
+        public static void LogWarning(string message) { Warnings.Add(message); }
+    }
+    public static class Application
+    {
+        public static string persistentDataPath;
+        public static event Func<bool> wantsToQuit;
+        public static void Quit() { }
+    }
     public static class SystemInfo { public static string operatingSystemFamily => "Test"; }
 }
 namespace Utilities.WebSockets
@@ -44,7 +55,6 @@ public class ChatManagerContext
     public static ChatManagerContext Current = new ChatManagerContext();
     public ConfigManager ConfigManager = new ConfigManager();
 }
-public class ConfigManager { public void RegisterConfig(Type type, string key, Action<IConfig> configure) { } }
 public class DiscordPostedMessage { public string id; public string channel_id; }
 public class DiscordMessageRef { }
 public class ReplayDiscordBinding { public string channelKey = "test"; public string slug = "replay"; }
@@ -60,16 +70,20 @@ public enum PitchStatus { Draft, PostedForVote }
 public class PitchCandidate
 {
     public string discordBotApplicationId, discordMessageId, discordChannelId;
+    public bool discordPinRemoved;
     public PitchStatus status;
 }
 public static class PitchDiscordPublisher { public static object BuildEmbed(PitchCandidate candidate) => new { title = "Submission pitch" }; }
 public class PitchCandidateStore
 {
+    public static readonly System.Collections.Generic.HashSet<string> ResumableVotes = new System.Collections.Generic.HashSet<string>();
+    public static bool CanResumeDiscordVote(string channel, string message) => ResumableVotes.Contains(channel + "/" + message);
+    public static void ConfirmDiscordUnpin(PitchCandidate candidate) => candidate.discordPinRemoved = true;
     public PitchCandidate Saved;
     public void Save(PitchCandidate candidate) => Saved = candidate;
     public System.Collections.Generic.IReadOnlyList<DiscordMessageRef> GetPostedPitchMessages(string channel, string exclude) => Array.Empty<DiscordMessageRef>();
     public static ReplayStatusRecord Counts = new ReplayStatusRecord();
-    public static bool TryApplyVote(string message, string channel, int up, int down, string source)
+    public static bool TryApplyVote(string message, string channel, int up, int down, string source, string discordUserId = null, System.Collections.Generic.IEnumerable<string> knownUpvoters = null)
     { if (message != "pitch") return false; Counts.upVotes += up; Counts.downVotes += down; return true; }
 }
 public class Channel { public bool active; public string slug; public string name; public string context; }
@@ -97,7 +111,14 @@ public static class DiscordRateLimit
 {
     public static bool TryGetRetryDelay(WebException error, out TimeSpan delay) { delay = default; return false; }
 }
+public static class DeploymentDrain
+{
+    public static bool IsDraining;
+    public static int ActiveGenerations;
+    public static bool TryBeginGeneration() { if (IsDraining) return false; ActiveGenerations++; return true; }
+    public static void EndGeneration() { ActiveGenerations--; }
+}
 public static class DiscordRecapGenerator
 {
-    public static Task<string> GenerateAsync(string instructions, string reports) => throw new Exception("Unexpected live recap generation");
+    public static Task<string> GenerateAsync(string instructions, string reports, Func<string, Task> progress = null) => throw new Exception("Unexpected live recap generation");
 }
