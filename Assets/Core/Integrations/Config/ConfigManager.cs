@@ -10,6 +10,7 @@ using UnityEngine;
 public class ConfigManager : MonoBehaviour
 {
     private static readonly HashSet<ConfigManager> liveManagers = new HashSet<ConfigManager>();
+    public static event Action Reloaded;
     private void Awake() => liveManagers.Add(this);
     private void OnDestroy() => liveManagers.Remove(this);
 
@@ -21,6 +22,7 @@ public class ConfigManager : MonoBehaviour
             manager.LoadConfigs();
             count++;
         }
+        Reloaded?.Invoke();
         return count;
     }
     public string SharedConfigPath = "hbox.json";

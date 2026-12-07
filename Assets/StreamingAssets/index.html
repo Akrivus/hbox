@@ -1066,6 +1066,7 @@
 					<button class="nav-tab" type="button" data-section-target="voting" role="tab" aria-selected="false">Voting</button>
 					<button class="nav-tab" type="button" data-section-target="usage" role="tab" aria-selected="false">Usage</button>
 					<button class="nav-tab" type="button" data-section-target="diagnostics" role="tab" aria-selected="false">Diagnostics</button>
+					<a class="nav-tab" href="/beats">Beat studio</a>
 				</div>
 			</div>
 		</nav>
@@ -1174,6 +1175,11 @@
 								<span class="muted">Generated and queued history</span>
 							</div>
 							<div id="episode-feed" class="feed tall"></div>
+						</section>
+						<section class="card">
+							<div class="card-head"><h2>YouTube Chat Inbox</h2><span class="muted">Saved viewer messages</span></div>
+							<p id="youtube-chat-status" class="muted">Loading collector status…</p>
+							<div id="youtube-chat-feed" class="feed tall"></div>
 						</section>
 					</div>
 				</div>
@@ -2138,6 +2144,7 @@
                             const scope = (recording.episodes || []).length > 1 ? ' (shared recording)' : '';
                             return `<div>${escapeHtml(label + scope)}: ${escapeHtml(recording.outputPath || recording.error || recording.startedAt || '')}</div>`;
                         }).join('') || 'No linked recordings'}</div>
+						<a href="/beats?channelKey=${encodeURIComponent(item.channelKey || '')}&amp;slug=${encodeURIComponent(item.slug || '')}">Create beat</a>
 						<div class="replay-votes">
 							<button class="replay-vote up" type="button" data-vote="up" data-channel-key="${escapeHtml(item.channelKey || '')}" data-slug="${escapeHtml(item.slug || '')}" aria-label="Thumbs up" title="Thumbs up" ${isVoting ? 'disabled' : ''}><span class="vote-icon">&#128077;</span><span>Up</span><small>${item.upVotes ?? 0}</small></button>
 							<button class="replay-vote down" type="button" data-vote="down" data-channel-key="${escapeHtml(item.channelKey || '')}" data-slug="${escapeHtml(item.slug || '')}" aria-label="Thumbs down" title="Thumbs down" ${isVoting ? 'disabled' : ''}><span class="vote-icon">&#128078;</span><span>Down</span><small>${item.downVotes ?? 0}</small></button>
@@ -2836,9 +2843,22 @@
 				}
 			}
 
+			async function loadYouTubeChat() {
+				const res = await fetch('/api/youtube/chat', { cache: 'no-store' });
+				if (!res.ok) throw new Error(`YouTube chat inbox: HTTP ${res.status}`);
+				const data = await res.json();
+				document.getElementById('youtube-chat-status').textContent = `${data.collectionStatus || 'Disabled'} · ${data.pendingCount || 0} pending · ${data.savedCount || 0} saved${data.deliveryStatus ? ' · ' + data.deliveryStatus : ''}${data.pitchStatus ? ' · ' + data.pitchStatus + ' · ' + (data.pendingClusters || 0) + ' clusters awaiting review' : ''}`;
+				const feed = document.getElementById('youtube-chat-feed');
+				feed.innerHTML = (data.messages || []).map(message => `<div class="feed-item">
+					<div class="feed-head"><span>${escapeHtml(message.authorName || 'YouTube viewer')}</span><span>${escapeHtml(formatTime(message.publishedAt || message.receivedAtUtc))}</span></div>
+					<div class="feed-copy" style="white-space:pre-wrap">${escapeHtml(message.text || '')}</div>
+					<div class="muted">${escapeHtml(message.discordMessageId ? 'Sent to Discord' : message.deliveryError || 'Waiting for Discord delivery')}</div>
+				</div>`).join('') || '<div class="feed-item"><div class="feed-copy">No saved YouTube messages yet.</div></div>';
+			}
+
 			async function refreshTelemetry(silent = false) {
 				try {
-					await Promise.all([loadEvents(), loadEpisodes(), loadPitches(), loadReplays(), loadMemory(), loadUsage()]);
+					await Promise.all([loadEvents(), loadEpisodes(), loadPitches(), loadReplays(), loadMemory(), loadUsage(), loadYouTubeChat()]);
 				} catch (err) {
 					if (!silent)
 						setStatus(`Telemetry refresh failed: ${err.message}`, true);

@@ -33,6 +33,7 @@ public class DiscordManager : MonoBehaviour, IConfigurable<DiscordConfigs>
         if (!string.IsNullOrWhiteSpace(contextKey))
             webhooksByContext[contextKey] = webhooks;
         url = c.AvatarURL;
+        BeatExportRuntime.RegisterAvatars(contextKey, c.AvatarURL);
 
         StartCoroutine(UpdateWebhooks());
     }

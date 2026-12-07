@@ -11,13 +11,16 @@ static class Tests
     private static int checks;
     static async Task Main(string[] args)
     {
+        if (args.Contains("--youtube-only")) { await YouTubeRelayTests.Run(); return; }
         if (args.Contains("--runtime-only")) { await RuntimeCommandTests.Run(); return; }
+        if (args.Contains("--private-votes-only")) { await PrivateVoteTests.Run(); return; }
         if (args.Contains("--pins-only"))
         {
             await PinLifecycle();
             Console.WriteLine($"{checks} Discord pin lifecycle checks passed.");
             return;
         }
+        await YouTubeRelayTests.Run();
         SubmissionConfigCompatibility();
         var config = new DiscordConfigs { AdminUserIds = new[] { "admin" }, AdminRoleIds = new[] { "admin-role" }, BoosterRoleIds = new[] { "boost-role" } };
         var policy = new DiscordParticipationPolicy(config);
@@ -94,6 +97,7 @@ static class Tests
         await RecapTests.Run();
         await PinLifecycle();
         await RuntimeCommandTests.Run();
+        await PrivateVoteTests.Run();
         Console.WriteLine($"{checks} Discord regression checks passed.");
     }
 
@@ -170,6 +174,22 @@ static class Tests
             Check(Newtonsoft.Json.JsonConvert.DeserializeObject<DiscordConfigs>(json).SubmissionChannels.Count == 0, "explicit canonical empty mapping overrides legacy config regardless of order");
         var custom = Newtonsoft.Json.JsonConvert.DeserializeObject<DiscordConfigs>("{'SubmissionChannels':{'channel':{'GeneratorSlug':'show-default','PromptRoot':'Custom Intake'}}}");
         Check(custom.SubmissionChannels["channel"].PromptRoot == "Custom Intake", "custom Vault roots remain untouched");
+        foreach (var json in new[]
+        {
+            "{'TipsChannels':{'legacy':{'GeneratorSlug':'old'}},'SubmissionChannels':{'current':{'GeneratorSlug':'new'}}}",
+            "{'SubmissionChannels':{'current':{'GeneratorSlug':'new'}},'TipsChannels':{'legacy':{'GeneratorSlug':'old'}}}"
+        })
+        {
+            var preferred = Newtonsoft.Json.JsonConvert.DeserializeObject<DiscordConfigs>(json);
+            Check(preferred.SubmissionChannels.Count == 1 && preferred.SubmissionChannels["current"].GeneratorSlug == "new", "canonical routes replace legacy routes without merging, regardless of order");
+        }
+        foreach (var json in new[]
+        {
+            "{'TipsChannels':{'legacy':{'GeneratorSlug':'old'}},'SubmissionChannels':null}",
+            "{'SubmissionChannels':null,'TipsChannels':{'legacy':{'GeneratorSlug':'old'}}}"
+        })
+            Check(Newtonsoft.Json.JsonConvert.DeserializeObject<DiscordConfigs>(json).SubmissionChannels == null, "explicit canonical null overrides legacy routes regardless of order");
+        Check(Newtonsoft.Json.JsonConvert.DeserializeObject<DiscordConfigs>(saved).SubmissionChannels["channel"].PromptRoot == "Discord Submissions", "migrated config round-trips using only canonical names");
     }
 
     static JObject IdeaCommand(int images = 0)

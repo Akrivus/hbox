@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Newtonsoft.Json;
 
 public class DiscordConfigs : IConfig
 {
@@ -18,7 +19,22 @@ public class DiscordConfigs : IConfig
     public int DefaultDailyRecapLimit { get; set; } = 3;
     public int BoosterDailyRecapLimit { get; set; } = 10;
     public int AdminDailyRecapLimit { get; set; } = 30;
-    public Dictionary<string, DiscordSubmissionChannelConfigs> SubmissionChannels { get; set; }
+    private Dictionary<string, DiscordSubmissionChannelConfigs> submissionChannels;
+    private bool submissionChannelsSpecified;
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public Dictionary<string, DiscordSubmissionChannelConfigs> SubmissionChannels
+    {
+        get => submissionChannels;
+        set { submissionChannels = value; submissionChannelsSpecified = true; }
+    }
+
+    // Read legacy configs, but always serialize the canonical name. Explicit canonical
+    // values (including empty/null mappings) win regardless of JSON property order.
+    [JsonProperty("TipsChannels")]
+    private Dictionary<string, DiscordSubmissionChannelConfigs> LegacyTipsChannels
+    {
+        set { if (!submissionChannelsSpecified) submissionChannels = value; }
+    }
     public int DefaultDailyIdeaLimit { get; set; } = 3;
     public int BoosterDailyIdeaLimit { get; set; } = 10;
     public string[] BoosterRoleIds { get; set; }

@@ -55,6 +55,9 @@ public class ServerSource : MonoBehaviour
         Instance = this;
 
         soccerReportDirectory = Path.Combine(Application.persistentDataPath, "soccer", "polbots", "reports");
+        BeatExportRuntime.RegisterRoutes(Path.Combine(Application.persistentDataPath, "beats"));
+        if (GetComponent<YouTubeChatIntake>() == null) gameObject.AddComponent<YouTubeChatIntake>();
+        AddApiRoute("GET", "/api/youtube/chat", () => Task.FromResult(YouTubeChatIntake.Snapshot));
 
         AddRoute("GET", "/", context => ProcessFileRequest(context, "index.html"));
         AddApiRoute("GET", "/api/health", GetHealthAsync);
@@ -121,6 +124,8 @@ public class ServerSource : MonoBehaviour
     {
         IsListening = false;
         cts.Cancel();
+        lock (pendingIdeaLock)
+            while (pendingSubmissionRequests.Count > 0) pendingSubmissionRequests.Dequeue().Completed?.Invoke(false);
 
         if (listener != null)
         {
@@ -349,6 +354,37 @@ public class ServerSource : MonoBehaviour
     }
 
     public static bool QueueSubmission(string slug, WebSourceDocument source, DiscordSubmissionChannelConfigs settings, Func<bool> isCurrent, Func<PitchCandidate, PitchCandidateStore, Task> publish)
+        => QueueSubmission(slug, source, settings, isCurrent, publish, null);
+
+    public static string ResolveYouTubePitchGenerator(string requested)
+    {
+        if (Instance == null) return null;
+        var current = ChatManager.Instance?.CurrentContext;
+        lock (Instance.generatorLock)
+        {
+            var slug = YouTubeConfigs.ResolveGeneratorSlug(requested, current?.Key, Instance.generators.Keys);
+            if (slug == null) return null;
+            var info = Instance.generators[slug];
+            if (info.generator == null) return null;
+            if (string.Equals(requested?.Trim(), "default", StringComparison.OrdinalIgnoreCase) && info.generator.ManagerContext != current)
+                return null;
+            return info.slug;
+        }
+    }
+
+    public static Task<bool> SubmitForReviewAsync(string slug, WebSourceDocument source, DiscordSubmissionChannelConfigs settings,
+        Func<bool> isCurrent, Func<PitchCandidate, PitchCandidateStore, Task> publish, CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return Task.FromResult(false);
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registration = token.Register(() => completion.TrySetCanceled());
+        if (!QueueSubmission(slug, source, settings, isCurrent, publish, success => { registration.Dispose(); completion.TrySetResult(success); }))
+        { registration.Dispose(); completion.TrySetResult(false); }
+        return completion.Task;
+    }
+
+    private static bool QueueSubmission(string slug, WebSourceDocument source, DiscordSubmissionChannelConfigs settings, Func<bool> isCurrent,
+        Func<PitchCandidate, PitchCandidateStore, Task> publish, Action<bool> completed)
     {
         if (Instance == null || source == null || string.IsNullOrWhiteSpace(slug))
             return false;
@@ -362,7 +398,8 @@ public class ServerSource : MonoBehaviour
                 Source = source,
                 Settings = settings,
                 IsCurrent = isCurrent,
-                Publish = publish
+                Publish = publish,
+                Completed = completed
             });
         return true;
     }
@@ -379,18 +416,24 @@ public class ServerSource : MonoBehaviour
         }
         if (submissionIntakes.TryGetValue(request.Slug, out var service))
             submissionTask = ProcessSubmissionAsync(service, request);
+        else request.Completed?.Invoke(false);
     }
 
     private async Task ProcessSubmissionAsync(DiscordSubmissionIntake service, PendingSubmissionRequest request)
     {
+        var success = false;
         try
         {
-            await service.SubmitAsync(request.Source, request.Settings, () => !cts.IsCancellationRequested && submissionIntakes.TryGetValue(request.Slug, out var current) && ReferenceEquals(current, service) && request.IsCurrent(), request.Publish);
+            bool Current() => !cts.IsCancellationRequested && submissionIntakes.TryGetValue(request.Slug, out var current) && ReferenceEquals(current, service) && request.IsCurrent();
+            if (!Current()) return;
+            await service.SubmitAsync(request.Source, request.Settings, Current, request.Publish);
+            success = Current();
         }
         catch (Exception e)
         {
             Debug.LogWarning("Discord submission pitch failed: " + e.Message);
         }
+        finally { request.Completed?.Invoke(success); }
     }
 
     private void EnqueueIdeaRequest(string slug, Idea idea)
@@ -1437,6 +1480,7 @@ public class ServerSource : MonoBehaviour
         public DiscordSubmissionChannelConfigs Settings;
         public Func<bool> IsCurrent;
         public Func<PitchCandidate, PitchCandidateStore, Task> Publish;
+        public Action<bool> Completed;
     }
 }
 

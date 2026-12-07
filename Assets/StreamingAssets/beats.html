@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Beat studio · HBOx</title>
+  <style>
+    :root{color-scheme:dark;font:15px/1.5 system-ui,sans-serif;color:#edf0f5;background:#121419}
+    [hidden]{display:none!important}
+    *{box-sizing:border-box}body{margin:0}header{border-bottom:1px solid #30343d;padding:20px 32px;display:flex;justify-content:space-between;align-items:center;gap:16px}h1{font-size:24px;letter-spacing:-.7px;margin:0}h2{font-size:16px;margin:0 0 16px}p{margin:6px 0 20px;color:#adb5c4}a{color:#a9b9ff}main{max-width:1500px;margin:auto;padding:28px;display:grid;grid-template-columns:minmax(320px,1fr) minmax(320px,1fr);gap:24px}.panel{background:#1b1e25;border:1px solid #30343d;border-radius:14px;padding:22px}label{display:block;font-size:13px;color:#b7c0d0;margin:12px 0 6px}input,select,button{font:inherit;border:1px solid #414858;border-radius:7px;padding:10px;background:#242934;color:#edf0f5}input,select{width:100%}button{cursor:pointer}button:hover{border-color:#99aaff}button:disabled{opacity:.45;cursor:default}.primary{background:#5769d5;border-color:#7586f1;font-weight:600}.range{display:flex;gap:12px}.range>div{flex:1}.actions{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}#transcript{max-height:530px;overflow:auto;margin-top:18px}.line{padding:12px;border:1px solid transparent;border-bottom-color:#30343d;white-space:pre-wrap;overflow-wrap:anywhere}.line.selected{background:#2c3453;border-color:#5869a0;border-radius:7px}.line strong{color:#d2d9ed}.line small{color:#aeb7c9}.line button{font-size:12px;padding:3px 8px;margin:4px 6px 0 0}.line p{color:#dde0e7;margin:5px 0}.hint{font-size:13px;color:#a6b0c0}.preview{background:#101216;border-radius:8px;padding:10px;margin-top:16px;min-height:140px;display:flex;align-items:flex-start;justify-content:center}canvas{width:100%;height:auto;display:block}#status{padding:12px 32px;margin:0;min-height:48px;border-bottom:1px solid #30343d;color:#b8c7ff}#status.error{color:#ffb1b1}#saved{margin-top:24px}.saved-row{display:block;width:100%;text-align:left;margin-top:8px}.saved-row small{display:block;color:#b2bbcd}#empty{padding:35px 10px;text-align:center;color:#a6b0c0}@media(max-width:800px){main{grid-template-columns:1fr;padding:16px}header{padding:16px}.panel{padding:16px}#status{padding:10px 16px}}
+  </style>
+  <style>
+    .line-heading{display:flex;align-items:center;gap:10px;margin:0 0 10px;color:#edf0f5;font-size:15px}
+    .line-heading input{width:20px;height:20px;flex:none;accent-color:#9caeff}
+    .line textarea{width:100%;resize:vertical;min-height:90px;font:inherit;line-height:1.5;padding:10px;border:1px solid #414858;border-radius:7px;background:#171b23;color:#edf0f5}
+    .line textarea:focus{outline:2px solid #99aaff;outline-offset:2px}
+    .line.edited textarea{border-color:#cfb87a}.edit-label{font-size:12px;color:#e1ce99;margin-left:8px}
+  </style>
+</head>
+<body>
+  <header><div><h1>Beat studio</h1><span class="hint">A small exchange. Ready to share.</span></div><a href="/">← Control panel</a></header>
+  <p id="status" role="status" aria-live="polite">Loading episodes…</p>
+  <main>
+    <section class="panel" aria-label="Select dialogue">
+      <h2>1. Choose an episode</h2>
+      <label for="search">Find an episode</label><input id="search" type="search" placeholder="Search titles or episode IDs">
+      <label for="episode">Saved episodes</label><select id="episode"><option value="">Choose an episode…</option></select>
+      <label for="title">Beat title</label><input id="title" maxlength="200" placeholder="An optional name for your collection">
+      <p class="hint">Check the dialogue lines you want to include, and edit their text for this beat. Unchecked lines are omitted. The episode stays unchanged.</p>
+      <div class="actions"><button id="select-all" disabled>Select all</button><button id="clear-selection" disabled>Clear selection</button></div>
+      <div id="transcript"></div>
+    </section>
+    <section class="panel" aria-label="Preview and export">
+      <h2>2. Save and export</h2><p>The image contains your selected dialogue in episode order, with character names and avatars. Saved beats keep your edits and the original text.</p>
+      <div class="actions"><button id="save" class="primary" disabled>Save beat</button><button id="export" disabled>Download PNG</button></div>
+      <p id="details" class="hint">Select an episode to begin.</p>
+      <div class="preview"><div id="empty">Your beat preview will appear here.</div><canvas id="preview" hidden></canvas></div>
+      <section id="saved"><h2>Saved beats</h2><div id="saved-list"></div></section>
+    </section>
+  </main>
+  <script src="/beats.js"></script>
+</body>
+</html>

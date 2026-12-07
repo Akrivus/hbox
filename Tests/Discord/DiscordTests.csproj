@@ -14,6 +14,12 @@
     <Compile Include="../../Assets/Core/Integrations/Config/ConfigManager.cs" />
     <Compile Include="RuntimeCommandTests.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordBotService.cs" />
+    <Compile Include="../../Assets/Core/Integrations/DiscordYouTubeIntake.cs" />
+    <Compile Include="../../Assets/Core/Integrations/YouTubeChatStore.cs" />
+    <Compile Include="../../Assets/Core/Integrations/Config/YouTubeConfigs.cs" />
+    <Compile Include="YouTubeRelayTests.cs" />
+    <Compile Include="../../Assets/Core/Integrations/DiscordPitchVoting.cs" />
+    <Compile Include="PrivateVoteTests.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordRecapService.cs" />
     <Compile Include="RecapTests.cs" />
     <Compile Include="EpisodeReportTests.cs" />

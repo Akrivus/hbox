@@ -66,16 +66,25 @@ public static class FolderSource
     public static ReplayStatusRecord ApplyVote(string channel, string slug, int up, int down, string source, string message)
     { Counts.upVotes += up; Counts.downVotes += down; return Counts; }
 }
-public enum PitchStatus { Draft, PostedForVote }
+public enum PitchStatus { Draft, PostedForVote, Approved, Rejected, Expired, QueuedAsIdea }
 public class PitchCandidate
 {
+    public WebSourceDocument source;
     public string discordBotApplicationId, discordMessageId, discordChannelId;
     public bool discordPinRemoved;
     public PitchStatus status;
+    public string id, channelKey, context, expiresAtUtc, createdAtUtc;
+    public int upVotes, downVotes, voteScore;
+    public int approvalScore = 100;
 }
 public static class PitchDiscordPublisher { public static object BuildEmbed(PitchCandidate candidate) => new { title = "Submission pitch" }; }
 public class PitchCandidateStore
 {
+    public static readonly System.Collections.Generic.List<PitchCandidate> PrivatePitches = new System.Collections.Generic.List<PitchCandidate>();
+    public static bool IsOpenDiscordVote(PitchCandidate candidate) => candidate != null && candidate.status == PitchStatus.PostedForVote &&
+        !string.IsNullOrWhiteSpace(candidate.discordMessageId) && !string.IsNullOrWhiteSpace(candidate.discordChannelId) &&
+        (string.IsNullOrWhiteSpace(candidate.expiresAtUtc) || (DateTimeOffset.TryParse(candidate.expiresAtUtc, out var expiry) && expiry > DateTimeOffset.UtcNow));
+    public static System.Collections.Generic.IReadOnlyList<PitchCandidate> GetVoteableDiscordPitches() => PrivatePitches.FindAll(IsOpenDiscordVote);
     public static readonly System.Collections.Generic.HashSet<string> ResumableVotes = new System.Collections.Generic.HashSet<string>();
     public static bool CanResumeDiscordVote(string channel, string message) => ResumableVotes.Contains(channel + "/" + message);
     public static void ConfirmDiscordUnpin(PitchCandidate candidate) => candidate.discordPinRemoved = true;
@@ -83,12 +92,32 @@ public class PitchCandidateStore
     public void Save(PitchCandidate candidate) => Saved = candidate;
     public System.Collections.Generic.IReadOnlyList<DiscordMessageRef> GetPostedPitchMessages(string channel, string exclude) => Array.Empty<DiscordMessageRef>();
     public static ReplayStatusRecord Counts = new ReplayStatusRecord();
-    public static bool TryApplyVote(string message, string channel, int up, int down, string source, string discordUserId = null, System.Collections.Generic.IEnumerable<string> knownUpvoters = null)
-    { if (message != "pitch") return false; Counts.upVotes += up; Counts.downVotes += down; return true; }
+    public static bool TryApplyVote(string message, string channel, int up, int down, string source, string discordUserId = null, System.Collections.Generic.IEnumerable<string> knownUpvoters = null, bool requireOpen = false)
+    {
+        var candidate = PrivatePitches.Find(value => value.discordMessageId == message && value.discordChannelId == channel);
+        if (candidate != null)
+        {
+            if (requireOpen && !IsOpenDiscordVote(candidate)) return false;
+            candidate.upVotes += up; candidate.downVotes += down; candidate.voteScore = candidate.upVotes - candidate.downVotes;
+            if (candidate.voteScore >= candidate.approvalScore) candidate.status = PitchStatus.QueuedAsIdea;
+            return true;
+        }
+        if (message != "pitch") return false; Counts.upVotes += up; Counts.downVotes += down; return true;
+    }
 }
 public class Channel { public bool active; public string slug; public string name; public string context; }
 public static class ServerSource
 {
+    public static string LastReviewGenerator;
+    public static string CurrentContextKey = "polbots";
+    public static string[] RegisteredGenerators = { "polbots-default", "pbnn-default", "romebots-default" };
+    public static string ResolveYouTubePitchGenerator(string requested) => YouTubeConfigs.ResolveGeneratorSlug(requested, CurrentContextKey, RegisteredGenerators);
+    public static Task<bool> SubmitForReviewAsync(string slug, WebSourceDocument source, DiscordSubmissionChannelConfigs settings,
+        Func<bool> current, Func<PitchCandidate, PitchCandidateStore, Task> publish, CancellationToken token)
+    {
+        LastReviewGenerator = slug;
+        return Task.FromResult(QueueSubmission(slug, source, settings, current, publish));
+    }
     public static readonly System.Collections.Generic.List<Idea> Ideas = new System.Collections.Generic.List<Idea>();
     public static bool AcceptIdeas = true;
     public static bool AcceptSubmissions = true;

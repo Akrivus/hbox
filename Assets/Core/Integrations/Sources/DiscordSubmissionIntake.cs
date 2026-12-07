@@ -45,8 +45,9 @@ public sealed class DiscordSubmissionIntake
     public async Task SubmitAsync(WebSourceDocument source, DiscordSubmissionChannelConfigs settings, Func<bool> isCurrent,
         Func<PitchCandidate, PitchCandidateStore, Task> publish = null)
     {
-        if (!historyAvailable || !isCurrent() || seen.Contains(source.Identity) || store.ContainsSource(source.Identity)) return;
-        var service = new PitchCandidateService(generator.ManagerContext, generator) { SourceSelftextMaxChars = 4000 };
+        if (!historyAvailable) throw new InvalidOperationException("Submission history is unavailable; pitch processing is stopped.");
+        if (!isCurrent() || seen.Contains(source.Identity) || store.ContainsSource(source.Identity)) return;
+        var service = new PitchCandidateService(generator.ManagerContext, generator) { SourceSelftextMaxChars = source.Provider == "youtube" ? 16000 : 4000 };
         var channel = settings.PitchChannelId ?? DiscordManager.GetStreamChannel(generator.ManagerContext);
         var candidate = await service.GenerateAsync(source, source.selftext, channel, settings.PitchExpirationMinutes, settings.PromptRoot);
         if (!isCurrent()) return;

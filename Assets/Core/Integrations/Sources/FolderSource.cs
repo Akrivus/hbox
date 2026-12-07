@@ -11,6 +11,7 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
 {
     private static readonly object replaySnapshotLock = new object();
     private static readonly Dictionary<string, List<ReplayStatusRecord>> replaySnapshots = new Dictionary<string, List<ReplayStatusRecord>>(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, List<ReplayStatusRecord>> beatEpisodeSnapshots = new Dictionary<string, List<ReplayStatusRecord>>(StringComparer.OrdinalIgnoreCase);
     private static readonly object instanceLock = new object();
     private static readonly Dictionary<string, FolderSource> instances = new Dictionary<string, FolderSource>(StringComparer.OrdinalIgnoreCase);
     private const float SweepIntervalSeconds = 15f;
@@ -50,6 +51,8 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
         }
 
         ReplayDirectory = c.ReplayDirectory;
+        if (boundContext != null && !string.IsNullOrWhiteSpace(ReplayDirectory))
+            BeatExportRuntime.RegisterChannel(boundContext.Key, GetReplayDirectoryPath());
         ReplayRate = c.ReplayRate;
         ReplaysPerBatch = c.ReplaysPerBatch;
         MaxReplayAgeInMinutes = c.MaxReplayAgeInMinutes;
@@ -370,6 +373,8 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
             if (instances.TryGetValue(boundContext.Key, out var current) && current == this)
                 instances.Remove(boundContext.Key);
         }
+        lock (replaySnapshotLock)
+            beatEpisodeSnapshots.Remove(boundContext.Key);
     }
 
     private string GetReplayDirectoryPath()
@@ -573,7 +578,13 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
             .ToList();
 
         lock (replaySnapshotLock)
+        {
             replaySnapshots[boundContext.Key] = snapshot;
+            // Editorial access includes older episodes excluded by playback's age window.
+            beatEpisodeSnapshots[boundContext.Key] = manifest.entries
+                .Where(entry => File.Exists(GetChatPath(entry.slug)))
+                .Select(entry => BuildReplayStatusRecord(entry, now)).Where(row => row != null).ToList();
+        }
     }
 
     private int GetReplayCooldownMinutes()
@@ -707,6 +718,14 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
                 .Select(CloneReplayStatusRecord)
                 .ToList();
         }
+    }
+
+    public static IReadOnlyList<ReplayStatusRecord> GetBeatEpisodes(string channelKey = null)
+    {
+        lock (replaySnapshotLock)
+            return beatEpisodeSnapshots.Values.SelectMany(rows => rows)
+                .Where(row => string.IsNullOrWhiteSpace(channelKey) || string.Equals(row.channelKey, channelKey, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(row => row.generatedAt).Select(CloneReplayStatusRecord).ToArray();
     }
 
     private static ReplayStatusRecord CloneReplayStatusRecord(ReplayStatusRecord record)

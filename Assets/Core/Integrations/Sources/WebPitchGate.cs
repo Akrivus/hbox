@@ -209,7 +209,19 @@ public sealed class PitchCandidateStore
         }
     }
 
-    public static bool TryApplyVote(string messageId, string channelId, int upDelta, int downDelta, string source, string discordUserId = null, IEnumerable<string> knownUpvoters = null)
+    public static bool IsOpenDiscordVote(PitchCandidate candidate) => candidate != null && candidate.status == PitchStatus.PostedForVote &&
+        !string.IsNullOrWhiteSpace(candidate.discordMessageId) && !string.IsNullOrWhiteSpace(candidate.discordChannelId) &&
+        (string.IsNullOrWhiteSpace(candidate.expiresAtUtc) ||
+            (DateTimeOffset.TryParse(candidate.expiresAtUtc, out var expiry) && expiry > DateTimeOffset.UtcNow));
+
+    public static IReadOnlyList<PitchCandidate> GetVoteableDiscordPitches()
+    {
+        lock (instanceLock)
+            return instances.Values.SelectMany(store => store.GetCandidates(null)).Where(IsOpenDiscordVote)
+                .OrderByDescending(candidate => candidate.createdAtUtc).ToList();
+    }
+
+    public static bool TryApplyVote(string messageId, string channelId, int upDelta, int downDelta, string source, string discordUserId = null, IEnumerable<string> knownUpvoters = null, bool requireOpen = false)
     {
         if (string.IsNullOrWhiteSpace(messageId))
             return false;
@@ -217,7 +229,7 @@ public sealed class PitchCandidateStore
         lock (instanceLock)
         {
             foreach (var store in instances.Values)
-                if (store.ApplyVoteByDiscordMessage(messageId, channelId, upDelta, downDelta, source, discordUserId, knownUpvoters))
+                if (store.ApplyVoteByDiscordMessage(messageId, channelId, upDelta, downDelta, source, discordUserId, knownUpvoters, requireOpen))
                     return true;
         }
 
@@ -299,7 +311,7 @@ public sealed class PitchCandidateStore
         }
     }
 
-    private bool ApplyVoteByDiscordMessage(string messageId, string channelId, int upDelta, int downDelta, string source, string discordUserId, IEnumerable<string> knownUpvoters)
+    private bool ApplyVoteByDiscordMessage(string messageId, string channelId, int upDelta, int downDelta, string source, string discordUserId, IEnumerable<string> knownUpvoters, bool requireOpen)
     {
         lock (sync)
         {
@@ -309,6 +321,7 @@ public sealed class PitchCandidateStore
 
             if (candidate == null)
                 return false;
+            if (requireOpen && !IsOpenDiscordVote(candidate)) return false;
 
             if (candidate.status == PitchStatus.PostedForVote && !IsExpired(candidate))
             {
@@ -636,7 +649,7 @@ public static class PitchDiscordPublisher
             Author = new DiscordEmbedAuthor
             {
                 Name = $"From {source?.DisplayName ?? "Reddit"}",
-                URL = provider == "reddit" ? "https://www.reddit.com" : provider == "discord" ? "https://discord.com" : "https://polymarket.com",
+                URL = provider == "youtube" ? "https://www.youtube.com" : provider == "reddit" ? "https://www.reddit.com" : provider == "discord" ? "https://discord.com" : "https://polymarket.com",
                 Icon = source?.logoUrl ?? SourceBrand.Logo(provider)
             },
             Thumbnail = new DiscordEmbedThumbnail { URL = source?.logoUrl ?? SourceBrand.Logo(provider) }

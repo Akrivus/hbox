@@ -12,7 +12,7 @@ using Newtonsoft.Json.Linq;
 using UnityEngine;
 using Utilities.WebSockets;
 
-public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
+public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
 {
     private const int DispatchOpcode = 0;
     private const int HeartbeatOpcode = 1;
@@ -119,7 +119,7 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
         recapCooldownSeconds = Math.Max(0, config?.RecapCooldownSeconds ?? 300);
         recapService = new DiscordRecapService(Path.Combine(Application.persistentDataPath, "discord-recaps"));
         participation.Configure(config);
-        reactionVotes = reactionVotes ?? new DiscordReactionVotes(
+        reactionVotes = reactionVotes ?? DiscordReactionVotes.Open(
             Path.Combine(Application.persistentDataPath, "hbox-discord-votes.json"), message => Debug.LogWarning(message));
 
         if (enableBot && !string.IsNullOrWhiteSpace(botToken))
@@ -494,7 +494,7 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     {
         var response = await SendRestJsonAsync($"https://discord.com/api/v10/channels/{channel}/messages", "POST", new
         {
-            content = "# :new: From Discord!",
+            content = "# :new: From " + (candidate.source?.DisplayName ?? "Discord") + "!",
             embeds = new[] { PitchDiscordPublisher.BuildEmbed(candidate) },
             allowed_mentions = new { parse = Array.Empty<string>() }
         });
@@ -683,6 +683,9 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
             case ApplicationCommandType:
                 await HandleApplicationCommandAsync(payload);
                 break;
+            case 3:
+                await HandlePitchVoteComponentAsync(payload);
+                break;
             }
         }
         catch (Exception e)
@@ -728,6 +731,11 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     private async Task HandleApplicationCommandAsync(JToken payload)
     {
         var commandName = payload?["data"]?["name"]?.Value<string>();
+        if (commandName == "vote")
+        {
+            await HandleVoteCommandAsync(payload);
+            return;
+        }
         if (commandName == "stream")
         {
             await HandleStreamCommandAsync(payload);
@@ -1192,6 +1200,7 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
     private object[] BuildSlashCommandsPayload()
     {
         var commands = new List<object>();
+        commands.Add(new { name = "vote", description = "Privately browse and vote on open pitches", type = 1 });
         commands.Add(new
         {
             name = "stream", description = "Get the stream link, or set it as an admin", type = 1,
@@ -1420,7 +1429,10 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
 
     protected virtual Task SendRestRequestAsync(string url, string method, object payload = null) => SendRestJsonAsync(url, method, payload);
 
-    protected virtual async Task<JToken> SendRestJsonAsync(string url, string method, object payload = null)
+    protected virtual Task<JToken> SendRestJsonAsync(string url, string method, object payload = null) =>
+        SendRestJsonAsync(url, method, payload, CancellationToken.None);
+
+    protected virtual async Task<JToken> SendRestJsonAsync(string url, string method, object payload, CancellationToken cancellationToken)
     {
         const int maxAttempts = 4;
         HistoryRequestWindow history = null;
@@ -1435,22 +1447,26 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
             {
                 if (!historyWindows.TryGetValue(key, out history)) historyWindows[key] = history = new HistoryRequestWindow();
             }
-            await history.Gate.WaitAsync().ConfigureAwait(false);
+            await history.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
         try
         {
             for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (history != null)
                 {
                     var delay = history.NextRequest - DateTimeOffset.UtcNow;
-                    if (delay > TimeSpan.Zero) await Task.Delay(delay).ConfigureAwait(false);
+                    if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
                 }
                 var request = (HttpWebRequest)WebRequest.Create(url);
                 request.Method = method;
                 request.ContentType = "application/json";
                 request.UserAgent = "HBOxDiscordBot/1.0";
                 request.Headers[HttpRequestHeader.Authorization] = $"Bot {botToken}";
+                request.Timeout = 20000;
+                request.ReadWriteTimeout = 20000;
+                using var cancelRequest = cancellationToken.Register(() => request.Abort());
                 try
                 {
                     if (payload != null)
@@ -1471,12 +1487,17 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
                     var text = await reader.ReadToEndAsync().ConfigureAwait(false);
                     return string.IsNullOrWhiteSpace(text) ? null : JToken.Parse(text);
                 }
+                catch (WebException e) when (cancellationToken.IsCancellationRequested)
+                {
+                    e.Response?.Dispose();
+                    throw new OperationCanceledException(cancellationToken);
+                }
                 catch (WebException e) when (attempt < maxAttempts && DiscordRateLimit.TryGetRetryDelay(e, out var retryDelay))
                 {
                     e.Response?.Dispose();
                     Debug.LogWarning($"Discord REST rate-limited; retrying {method} in {retryDelay.TotalSeconds:0.##}s.");
                     if (history != null) history.NextRequest = DateTimeOffset.UtcNow + retryDelay;
-                    else await Task.Delay(retryDelay).ConfigureAwait(false);
+                    else await Task.Delay(retryDelay, cancellationToken).ConfigureAwait(false);
                 }
                 catch (WebException e) when (attempt < maxAttempts && (method == "GET" || method == "PATCH") &&
                     (e.Status == WebExceptionStatus.ConnectFailure || e.Status == WebExceptionStatus.ReceiveFailure ||
@@ -1486,7 +1507,7 @@ public class DiscordBotService : MonoBehaviour, IConfigurable<DiscordConfigs>
                     e.Response?.Dispose();
                     var retryDelay = TimeSpan.FromSeconds(Math.Pow(2, attempt - 1));
                     Debug.LogWarning($"Discord REST connection failed; retrying {method} in {retryDelay.TotalSeconds:0.##}s.");
-                    await Task.Delay(retryDelay).ConfigureAwait(false);
+                    await Task.Delay(retryDelay, cancellationToken).ConfigureAwait(false);
                 }
                 catch (WebException e)
                 {

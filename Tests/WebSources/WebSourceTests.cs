@@ -17,12 +17,18 @@ static class Tests
         Directory.SetCurrentDirectory(sandbox);
         try
         {
+            if (args.Contains("--youtube-clusters-only"))
+            {
+                await YouTubeClusterPitchGate();
+                Console.WriteLine($"{checks} YouTube shared pitch process checks passed."); return;
+            }
             ConfigAndSchedule();
             var document = Parsing();
             await ImageAttachments(root);
             await DiscordSubmissions(root);
             await IndependentImagePlanning(root);
             await CommandPitchGate(root);
+            await YouTubeClusterPitchGate();
             await AutoApprovalControls();
             if (args.Length == 1)
             {
@@ -32,6 +38,7 @@ static class Tests
             VotingAndCompatibility(document);
             PinRecovery(document);
             PremiereVoting(document);
+            PrivateVoteApproval(document);
             await Batching(document);
             Console.WriteLine($"Web source tests passed: {checks} checks (image discovery/context/replays, parsing, schedules, legacy persistence, voting, batching and reloads).");
         }
@@ -258,6 +265,41 @@ static class Tests
         Check(context.Generator.Ideas.Count == 1 && DiscordManager.Posted == posts + 1, "redelivered command cannot generate or post twice");
     }
 
+    static async Task YouTubeClusterPitchGate()
+    {
+        var context = Context("youtube-" + Guid.NewGuid().ToString("N")); context.Generator.slug = context.Key + "-default";
+        var messages = new JArray(Enumerable.Range(0, 8).Select(i => new JObject { ["messageId"] = "message-" + i,
+            ["author"] = "viewer-" + (i % 2), ["text"] = new string('x', 600) + (i == 7 ? "TAIL_OF_CLUSTER" : "") }));
+        var source = new WebSourceDocument { provider = "youtube", id = "cluster:stable", title = "A viewer conversation", author = "Two viewers",
+            selftext = messages.ToString(), url = "https://www.youtube.com/watch?v=abcDEF_12-3", youtubeChat = new YouTubeChatClusterMetadata
+            { videoId = "abcDEF_12-3", liveChatId = "chat", messageIds = Enumerable.Range(0, 8).Select(i => "message-" + i).ToArray() } };
+        var policy = new DiscordSubmissionChannelConfigs { GeneratorSlug = context.Generator.slug, PromptRoot = "YouTube Chat", PitchChannelId = "reviews",
+            PitchMinimumVotesToQueue = 2, PitchApprovalScore = 2 };
+        var intake = new DiscordSubmissionIntake(context.Generator); var posts = DiscordManager.Posted;
+        await intake.SubmitAsync(source, policy, () => true);
+        Check(DiscordManager.Posted == posts + 1 && context.Generator.Ideas.Count == 0, "YouTube cluster becomes an evaluated pitch, never a direct episode");
+        Check(LLM.LastPrompt.Contains("TAIL_OF_CLUSTER"), "Both pitch generation and evaluation receive the complete bounded conversation beyond the old 4000-character limit");
+        var candidate = PitchCandidateStore.GetPitchStatus(context.Key).Single();
+        var embed = PitchDiscordPublisher.BuildEmbed(candidate);
+        Check(candidate.source.youtubeChat.messageIds.Length == 8 && embed.Author.Name == "From YouTube" && embed.Author.URL == "https://www.youtube.com" && embed.Color == 0xFF0000, "Normal pitch cards preserve YouTube provenance and branding");
+        PitchCandidateStore.ApplyVote(context.Key, candidate.id, 1, 0, "test");
+        Check(context.Generator.Ideas.Count == 0, "Cluster waits for the configured vote thresholds");
+        PitchCandidateStore.ApplyVote(context.Key, candidate.id, 1, 0, "test");
+        Check(context.Generator.Ideas.Count == 1 && context.Generator.Ideas[0].Source == "youtube" && context.Generator.Ideas[0].Prompt.Contains("TAIL_OF_CLUSTER"), "Normal winning-pitch conversion queues an attributed episode idea with original conversation");
+        var calls = LLM.CandidateCalls;
+        await new DiscordSubmissionIntake(context.Generator).SubmitAsync(source, policy, () => true);
+        Check(LLM.CandidateCalls == calls && DiscordManager.Posted == posts + 1, "Restarted cluster processing does not regenerate or repost an existing pitch");
+        source = JObject.FromObject(source).ToObject<WebSourceDocument>(); source.id = "cluster:banter"; LLM.Reject = true;
+        await intake.SubmitAsync(source, policy, () => true); calls = LLM.CandidateCalls;
+        await new DiscordSubmissionIntake(context.Generator).SubmitAsync(source, policy, () => true); LLM.Reject = false;
+        Check(DiscordManager.Posted == posts + 1 && LLM.CandidateCalls == calls && context.Generator.Ideas.Count == 1, "Evaluator rejection does not post or queue; rejection deduplication survives restart");
+        source.id = "cluster:retry";
+        try { await intake.SubmitAsync(source, policy, () => true, (c,s) => throw new IOException("fake Discord failure")); throw new Exception("Expected publish failure"); }
+        catch (IOException) { checks++; }
+        await intake.SubmitAsync(source, policy, () => true);
+        Check(DiscordManager.Posted == posts + 2 && context.Generator.Ideas.Count == 1, "Publication failures remain retryable and never bypass voting");
+    }
+
     static async Task AutoApprovalControls()
     {
         var context = Context();
@@ -466,6 +508,31 @@ static class Tests
         PitchCandidateStore.TryApplyVote(pitch.discordMessageId, pitch.discordChannelId, 1, 0, "test", "deciding", new[] { "legacy-voter" });
         Check(restarted.Generator.Ideas.Last().PremiereDiscordUserIds.OrderBy(id => id).SequenceEqual(new[] { "deciding", "legacy-voter" }),
             "existing ledger voters are included when an older active pitch wins approval");
+    }
+
+    static void PrivateVoteApproval(WebSourceDocument document)
+    {
+        var context = Context();
+        var store = PitchCandidateStore.GetOrCreate(context, context.Generator);
+        var pitch = PitchCandidateFactory.FromText("Title: Private voting", document, "test-generator", "#stream", 180);
+        pitch.id = "private-approval"; pitch.discordChannelId = "private-channel"; pitch.discordMessageId = "private-poll";
+        pitch.status = PitchStatus.PostedForVote; pitch.minimumVotesToQueue = 3; pitch.approvalScore = 3;
+        store.Save(pitch);
+        var ledger = new DiscordReactionVotes(Path.GetFullPath("private-votes.json"), null);
+        bool Choose(string user, int weight, string choice) => ledger.Select(pitch.discordChannelId, pitch.discordMessageId, user, choice, weight,
+            (up, down) => PitchCandidateStore.TryApplyVote(pitch.discordMessageId, pitch.discordChannelId, up, down,
+                "discord-private-vote", user, ledger.GetUpvoters(pitch.discordChannelId, pitch.discordMessageId), requireOpen: true));
+        Check(Choose("booster", 2, "Up") && Choose("deciding", 1, "Up") && context.Generator.Ideas.Count == 1,
+            "private votes use production thresholds and queue the winning idea once");
+        Check(context.Generator.Ideas.Single().PremiereDiscordUserIds.OrderBy(id => id).SequenceEqual(new[] { "booster", "deciding" }),
+            "private approving voters receive the same premiere metadata as channel voters");
+        Check(DiscordBotService.Unpinned.Contains(pitch.discordMessageId) && !PitchCandidateStore.GetVoteableDiscordPitches().Any(value => value.id == pitch.id),
+            "private approval unpins the original card and removes it from the live deck");
+        Check(!Choose("booster", 2, "Down") && pitch.upVotes == 3 && context.Generator.Ideas.Count == 1,
+            "atomic open-vote check rejects a stale change after approval");
+        pitch.status = PitchStatus.PostedForVote; pitch.expiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
+        Check(!Choose("late", 1, "Up") && ledger.GetVotes(pitch.discordChannelId, pitch.discordMessageId, "late").Up == 0,
+            "timed-out pitches reject private votes without consuming a ledger entry");
     }
 
     static async Task Batching(WebSourceDocument document)

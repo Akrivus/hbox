@@ -110,5 +110,22 @@
     "AdminDailyIdeaLimit": 30,
     "AdminRoleIds": [],
     "AdminUserIds": []
+  },
+  {
+    "Type": "youtube",
+    "EnableChatIntake": false,
+    "ApiKey": "YOUR_YOUTUBE_DATA_API_KEY",
+    "ChatDiscordChannelId": "YOUR_DISCORD_CHANNEL_ID",
+    "ChatPollIntervalSeconds": 60,
+    "EnableChatPitches": false,
+    "ChatPitchGeneratorSlug": "default",
+    "ChatClusterIdleSeconds": 120,
+    "ChatClusterWindowSeconds": 600,
+    "ChatClusterMaxMessages": 20,
+    "ChatPitchLookbackMinutes": 60,
+    "ChatPitchMinimumIntervalSeconds": 600,
+    "ChatPitchExpirationMinutes": 180,
+    "ChatPitchMinimumVotesToQueue": 1,
+    "ChatPitchApprovalScore": 1
   }
 ]
