@@ -59,10 +59,8 @@ public sealed class DiscordSubmissionIntake
             else PitchDiscordPublisher.Publish(candidate, store, generator.ManagerContext);
         }
         // Record evaluator rejections as well as accepted polls; gateway redelivery is not a new submission.
+        var next = new HashSet<string>(seen) { source.Identity };
+        AtomicJsonFile.Write(historyPath, next);
         seen.Add(source.Identity);
-        var temporary = historyPath + ".tmp";
-        File.WriteAllText(temporary, JsonConvert.SerializeObject(seen));
-        if (File.Exists(historyPath)) File.Replace(temporary, historyPath, null);
-        else File.Move(temporary, historyPath);
     }
 }

@@ -14,6 +14,7 @@ public sealed class YouTubeChatMessage
     public string liveChatId;
     public string authorChannelId;
     public string authorName;
+    public string authorProfileImageUrl;
     public string text;
     public string type;
     public string publishedAt;
@@ -33,6 +34,10 @@ public sealed class YouTubeChatCursor
     public string liveChatId;
     public string pageToken;
     public DateTimeOffset nextPollAtUtc;
+    public string errorReason;
+    public string errorDetailReason;
+    public int? errorStatusCode;
+    public string errorStage;
 }
 
 // Write each message before committing its continuation token. A failed batch can safely be replayed.
@@ -87,7 +92,7 @@ public sealed class YouTubeChatStore
         lock (sync) { Write(Path.Combine(root, "cursor.json"), value); cursor = Copy(value); }
     }
 
-    public int Capture(string videoId, string liveChatId, JObject page, DateTimeOffset now)
+    public int Capture(string videoId, string liveChatId, JObject page, DateTimeOffset now, string ignoredAuthorChannelId = null)
     {
         var added = 0;
         lock (sync)
@@ -104,8 +109,10 @@ public sealed class YouTubeChatStore
                 var message = new YouTubeChatMessage { id = id, videoId = videoId, liveChatId = liveChatId,
                     authorChannelId = (string)item["authorDetails"]?["channelId"] ?? (string)snippet?["authorChannelId"],
                     authorName = (string)item["authorDetails"]?["displayName"] ?? "YouTube viewer",
+                    authorProfileImageUrl = (string)item["authorDetails"]?["profileImageUrl"],
                     text = text, type = type, publishedAt = (string)snippet?["publishedAt"], receivedAtUtc = now };
                 var key = Key(message);
+                if (!string.IsNullOrWhiteSpace(ignoredAuthorChannelId) && message.authorChannelId == ignoredAuthorChannelId) continue;
                 if (messages.ContainsKey(key)) continue;
                 Write(Path.Combine(root, "messages", key + ".json"), message);
                 messages.Add(key, message); added++;

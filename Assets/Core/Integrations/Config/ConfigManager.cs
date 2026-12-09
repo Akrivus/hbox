@@ -17,13 +17,39 @@ public class ConfigManager : MonoBehaviour
     public static int ReloadAll()
     {
         var count = 0;
+        var failures = new List<string>();
         foreach (var manager in new List<ConfigManager>(liveManagers))
         {
-            manager.LoadConfigs();
-            count++;
+            if (manager == null) { liveManagers.Remove(manager); continue; }
+            try { manager.LoadConfigs(); count++; }
+            catch (ConfigRefreshException error) { failures.AddRange(error.Failures); }
+            catch (Exception error) { RecordFailure(failures, manager.ConfigLabel, error); }
         }
-        Reloaded?.Invoke();
+        // Machine-wide collectors must still refresh when a scene's configuration handler fails.
+        foreach (Action handler in Reloaded?.GetInvocationList() ?? Array.Empty<Delegate>())
+        {
+            if (DestroyedTarget(handler)) { Reloaded -= handler; continue; }
+            try { handler(); }
+            catch (Exception error) { RecordFailure(failures, "reload listener " + HandlerLabel(handler), error); }
+        }
+        if (failures.Count > 0) throw new ConfigRefreshException(failures);
         return count;
+    }
+    public sealed class ConfigRefreshException : Exception
+    {
+        public IReadOnlyList<string> Failures { get; }
+        public ConfigRefreshException(List<string> failures) : base("Config refresh errors: " + string.Join("; ", failures))
+        { Failures = failures.ToArray(); }
+    }
+    private string ConfigLabel => "config " + Path.GetFileName(ConfigPath ?? "") + " (shared " + Path.GetFileName(SharedConfigPath ?? "") + ")";
+    private static string HandlerLabel(Delegate handler) => handler.Method.DeclaringType?.FullName + "." + handler.Method.Name;
+    private static void RecordFailure(List<string> failures, string scope, Exception error)
+    {
+        // Exception.Message and ToString can contain raw JSON, API keys or request URLs. Metadata and
+        // StackTrace identify the failing component without echoing its input or credential values.
+        var safe = scope + ": " + error.GetType().Name;
+        failures.Add(safe);
+        Debug.LogWarning("Config refresh failure in " + safe + "\n" + error.StackTrace);
     }
     public string SharedConfigPath = "hbox.json";
     public string ConfigPath = "config.json";
@@ -36,6 +62,7 @@ public class ConfigManager : MonoBehaviour
 
     private Dictionary<string, Type> casters = new Dictionary<string, Type>();
     private Dictionary<string, List<Action<object>>> handlers = new Dictionary<string, List<Action<object>>>();
+    private readonly Dictionary<Delegate, UnityEngine.Object> handlerOwners = new Dictionary<Delegate, UnityEngine.Object>();
     private List<object> configs = new List<object>();
     private Dictionary<object, string> configTypes = new Dictionary<object, string>();
 
@@ -50,8 +77,15 @@ public class ConfigManager : MonoBehaviour
         LoadConfigs();
     }
 
-    public void RegisterConfig(Type cast, string type, Action<object> handler)
+    public void RegisterConfig(Type cast, string type, Action<object> handler, UnityEngine.Object owner = null)
     {
+        if (handler == null) throw new ArgumentNullException(nameof(handler));
+        PruneDestroyedHandlers();
+        // Lambdas that only capture this have the component as their target. Explicit ownership also
+        // supports closures capturing additional locals, whose delegate target is a plain managed object.
+        var target = !ReferenceEquals(owner, null) ? owner : handler.Target as UnityEngine.Object;
+        if (!ReferenceEquals(target, null)) handlerOwners[handler] = target;
+        if (IsDestroyedHandler(handler)) { handlerOwners.Remove(handler); return; }
         casters[type] = cast;
 
         if (!handlers.TryGetValue(type, out var handlerList))
@@ -75,31 +109,69 @@ public class ConfigManager : MonoBehaviour
             handler(config);
         }
     }
+    public void UnregisterConfig(string type, Action<object> handler)
+    {
+        if (handler == null) return;
+        if (handlers.TryGetValue(type, out var list)) list.Remove(handler);
+        handlerOwners.Remove(handler);
+    }
+    private static bool DestroyedTarget(Delegate handler) => handler.Target is UnityEngine.Object target && target == null;
+    private bool IsDestroyedHandler(Delegate handler) => DestroyedTarget(handler) ||
+        (handlerOwners.TryGetValue(handler, out var owner) && owner == null);
+    private void PruneDestroyedHandlers()
+    {
+        var dead = new List<Delegate>();
+        foreach (var list in handlers.Values)
+            foreach (var handler in list.ToArray())
+                if (IsDestroyedHandler(handler)) { list.Remove(handler); dead.Add(handler); }
+        foreach (var handler in dead) handlerOwners.Remove(handler);
+    }
 
     public void LoadConfigs()
     {
-        var j = LoadMergedConfigArray();
+        PruneDestroyedHandlers();
+        JArray j;
+        try { j = LoadMergedConfigArray(); }
+        catch (Exception error)
+        {
+            var readFailures = new List<string>(); RecordFailure(readFailures, ConfigLabel, error);
+            throw new ConfigRefreshException(readFailures);
+        }
         if (j == null)
             return;
 
         var loaded = new List<object>();
         var types = new Dictionary<object, string>();
+        var failures = new List<string>();
         foreach (var i in j)
         {
+            if (!(i is JObject)) continue;
             var type = i["Type"]?.Value<string>();
             if (string.IsNullOrWhiteSpace(type))
                 continue;
             if (!handlers.ContainsKey(type))
                 continue;
-            var obj = JsonConvert.DeserializeObject(i.ToString(), casters[type]);
-            loaded.Add(obj);
-            types[obj] = type;
+            try
+            {
+                var obj = JsonConvert.DeserializeObject(i.ToString(), casters[type]);
+                if (obj == null) throw new InvalidDataException("Configuration block could not be deserialized.");
+                loaded.Add(obj);
+                types[obj] = type;
+            }
+            catch (Exception error) { RecordFailure(failures, ConfigLabel + ", block " + type, error); }
         }
         // Replace cached settings so newly registered handlers never replay stale reloads.
         configs = loaded;
         configTypes = types;
         foreach (var obj in loaded)
-            foreach (var handler in handlers[types[obj]].ToArray()) handler(obj);
+            foreach (var handler in handlers[types[obj]].ToArray())
+            {
+                // Another handler may have unloaded its scene since the callback snapshot was taken.
+                if (IsDestroyedHandler(handler)) continue;
+                try { handler(obj); }
+                catch (Exception error) { RecordFailure(failures, ConfigLabel + ", handler " + HandlerLabel(handler), error); }
+            }
+        if (failures.Count > 0) throw new ConfigRefreshException(failures);
     }
 
     private JArray LoadMergedConfigArray()

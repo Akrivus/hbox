@@ -68,6 +68,8 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
     private DiscordReactionVotes reactionVotes;
     private readonly SemaphoreSlim pinLock = new SemaphoreSlim(1, 1);
     private readonly HashSet<string> pitchUnpinsInFlight = new HashSet<string>();
+    private readonly Dictionary<string, (int Failures, DateTimeOffset NextAttempt)> unpinRetries = new Dictionary<string, (int, DateTimeOffset)>();
+    protected virtual DateTimeOffset UnpinTime => DateTimeOffset.UtcNow;
     private readonly Dictionary<string, (DiscordPostedMessage Message, bool Pitch)> pinnedMessages = new Dictionary<string, (DiscordPostedMessage, bool)>();
     private Task pinCleanup;
     private bool closing;
@@ -89,17 +91,21 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
     private string sessionId;
     private string resumeGatewayUrl;
     private string selfUserId;
+    private ConfigManager boundConfigManager;
+    private Action<object> configHandler;
 
     public static DiscordBotService Instance { get; private set; }
 
     public void Configure(DiscordConfigs config)
     {
+        ConfigureLiveReactions(config?.LiveReactions);
         var routes = new Dictionary<string, DiscordSubmissionChannelConfigs>();
         foreach (var pair in config?.SubmissionChannels ?? new Dictionary<string, DiscordSubmissionChannelConfigs>())
         {
             pair.Value?.Validate();
             if (pair.Value?.Enabled == true && !string.IsNullOrWhiteSpace(pair.Key)) routes[pair.Key] = pair.Value;
         }
+        ConfigureLiveReactions(config?.LiveReactions);
         submissionChannels = routes;
         knownBots.Add(this);
         RebuildSubmissionRoutes(this);
@@ -136,11 +142,15 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
         unityContext = SynchronizationContext.Current;
         Instance = this;
         Application.wantsToQuit += WantsToQuit;
-        ChatManagerContext.Current.ConfigManager.RegisterConfig(typeof(DiscordConfigs), "discord", config => Configure((DiscordConfigs)config));
+        boundConfigManager = (GetComponentInParent<ChatManagerContext>() ?? ChatManagerContext.Current).ConfigManager;
+        configHandler = config => Configure((DiscordConfigs)config);
+        boundConfigManager.RegisterConfig(typeof(DiscordConfigs), "discord", configHandler, this);
     }
 
     private void OnDestroy()
     {
+        boundConfigManager?.UnregisterConfig("discord", configHandler);
+        StopLiveReactions();
         Application.wantsToQuit -= WantsToQuit;
         _ = CleanupPinsAsync();
         knownBots.Remove(this);
@@ -419,7 +429,7 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
                 await HandleInteractionAsync(payload);
                 break;
             case "MESSAGE_CREATE":
-                await HandleSubmissionMessageAsync(payload);
+                if (!QueueLiveMention(payload)) await HandleSubmissionMessageAsync(payload);
                 break;
         }
     }
@@ -472,7 +482,7 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
     }
 
     private int GatewayIntents => IntentGuilds | IntentGuildMessageReactions |
-        (allSubmissionChannels.Count == 0 ? 0 : IntentGuildMessages | IntentMessageContent);
+        (allSubmissionChannels.Count == 0 ? (LiveMentionsEnabled ? IntentGuildMessages : 0) : IntentGuildMessages | IntentMessageContent);
 
     protected virtual Task PrepareSubmissionImagesAsync(WebSourceDocument source) => ImageAttachmentService.PrepareAsync(source.images, null);
 
@@ -573,7 +583,10 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
 
         var weight = participation.VoteWeight(payload?["guild_id"]?.Value<string>(), userId, payload?["member"]);
         var source = isAdd ? "discord-reaction-add" : "discord-reaction-remove";
-        reactionVotes.Apply(channelId, messageId, userId, voteKind.ToString(), isAdd, weight, delta =>
+        var ledgerChannel = binding == null ? channelId : "replay:" + binding.channelKey;
+        var ledgerMessage = binding == null ? messageId : binding.slug;
+        if (binding != null) reactionVotes.ImportMessageVotes(channelId, messageId, ledgerChannel, ledgerMessage, userId);
+        reactionVotes.Apply(ledgerChannel, ledgerMessage, userId, voteKind.ToString(), isAdd, weight, delta =>
         {
             var upDelta = voteKind == ReplayVoteKind.Up ? delta : 0;
             var downDelta = voteKind == ReplayVoteKind.Down ? delta : 0;
@@ -647,22 +660,29 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
     private async Task<bool> UnpinTrackedMessageAsync(DiscordPostedMessage message)
     {
         var key = $"{message.channel_id}/{message.id}";
+        unpinRetries.TryGetValue(key, out var retry);
+        if (retry.NextAttempt > UnpinTime) return false;
         // Retain failed cleanup requests, including messages restored from an earlier run.
         pinnedMessages[key] = (message, false);
         try
         {
             await UnpinMessageAsync(message.channel_id, message.id);
             pinnedMessages.Remove(key);
+            unpinRetries.Remove(key);
             return true;
         }
         catch (WebException e) when ((e.Response as HttpWebResponse)?.StatusCode == HttpStatusCode.NotFound)
         {
             pinnedMessages.Remove(key);
+            unpinRetries.Remove(key);
             return true;
         }
         catch (Exception e)
         {
-            Debug.LogWarning($"Discord bot failed to unpin {message.channel_id}/{message.id}: {e.Message}");
+            var serverDelay = e.Data["DiscordRetryAfterSeconds"] is double seconds ? TimeSpan.FromSeconds(seconds) : TimeSpan.Zero;
+            var delay = DiscordRestThrottle.CleanupBackoff(retry.Failures + 1, serverDelay);
+            unpinRetries[key] = (retry.Failures + 1, UnpinTime + delay);
+            Debug.LogWarning($"Discord unpin {message.channel_id}/{message.id} deferred for {delay.TotalSeconds:0.##}s after failure {retry.Failures + 1}: {e.Message}");
             return false;
         }
     }
@@ -684,7 +704,7 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
                 await HandleApplicationCommandAsync(payload);
                 break;
             case 3:
-                await HandlePitchVoteComponentAsync(payload);
+                await HandlePrivateVoteComponentAsync(payload);
                 break;
             }
         }
@@ -731,14 +751,19 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
     private async Task HandleApplicationCommandAsync(JToken payload)
     {
         var commandName = payload?["data"]?["name"]?.Value<string>();
-        if (commandName == "vote")
+        if (commandName == "vote" || commandName == "rate")
         {
-            await HandleVoteCommandAsync(payload);
+            await HandleVoteCommandAsync(payload, commandName == "rate");
             return;
         }
         if (commandName == "stream")
         {
             await HandleStreamCommandAsync(payload);
+            return;
+        }
+        if (commandName == "invite")
+        {
+            await HandleInviteCommandAsync(payload);
             return;
         }
         if (commandName == "refresh")
@@ -796,6 +821,31 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
         }
     }
 
+    private async Task HandleInviteCommandAsync(JToken payload)
+    {
+        var value = GetStringOption(payload, "set");
+        var clear = payload?["data"]?["options"]?.FirstOrDefault(option => option.Value<string>("name") == "clear")?.Value<bool>("value") == true;
+        if ((value != null || clear) && !IsAdminInteraction(payload))
+        {
+            await PrivateReplyAsync(payload, "Access denied. Only admins can change the Discord invite.");
+            return;
+        }
+        if (value != null && clear) { await PrivateReplyAsync(payload, "Use either set or clear, not both."); return; }
+        try
+        {
+            if (value != null || clear) PremiereState.SetInviteUrl(clear ? null : value);
+            await PrivateReplyAsync(payload, clear ? "Discord invite cleared; YouTube replies will omit it."
+                : PremiereState.InviteUrl is string url ? (value == null ? "Join Discord: " : "Discord invite saved: ") + "<" + url + ">"
+                : "No Discord invite is set. An admin can set one with `/invite set:<url>`.");
+        }
+        catch (ArgumentException error) { await PrivateReplyAsync(payload, error.Message); }
+        catch (Exception error)
+        {
+            Debug.LogWarning("Discord invite could not be loaded or saved: " + error.GetType().Name);
+            await PrivateReplyAsync(payload, "The Discord invite could not be loaded or saved. Check the application logs.");
+        }
+    }
+
     private async Task HandleRefreshCommandAsync(JToken payload)
     {
         if (!IsAdminInteraction(payload))
@@ -806,9 +856,14 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
         await RespondToInteractionAsync(payload, DeferredChannelMessageWithSourceResponseType, new { flags = 64 });
         string result;
         try { result = $"Reloaded configs for {await ReloadRuntimeConfigsAsync()} loaded contexts. Playback continues."; }
+        catch (ConfigManager.ConfigRefreshException error)
+        {
+            result = "Config refresh completed with errors; unaffected settings and collectors were refreshed. " +
+                string.Join("; ", error.Failures.Take(3)) + ". Check the application logs for handler stack traces.";
+        }
         catch (Exception e)
         {
-            Debug.LogWarning("Discord config refresh failed: " + e.Message);
+            Debug.LogWarning("Discord config refresh failed: " + e.GetType().Name + "\n" + e.StackTrace);
             result = "Config refresh failed; some settings may already have applied. Check the application logs.";
         }
         await RespondIdeaResultAsync(payload, result, true);
@@ -1201,12 +1256,20 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
     {
         var commands = new List<object>();
         commands.Add(new { name = "vote", description = "Privately browse and vote on open pitches", type = 1 });
+        commands.Add(new { name = "rate", description = "Privately browse and rate episodes for replay", type = 1 });
         commands.Add(new
         {
             name = "stream", description = "Get the stream link, or set it as an admin", type = 1,
             options = new object[] { new { type = 3, name = "set", description = "Admin only: the stream URL", required = false, max_length = 1500 } }
         });
         commands.Add(new { name = "refresh", description = "Admin only: reload configs without restarting playback", type = 1 });
+        commands.Add(new
+        {
+            name = "invite", description = "Get the Discord invite, or change it as an admin", type = 1,
+            options = new object[] {
+                new { type = 3, name = "set", description = "Admin only: Discord invite included in YouTube topic replies", required = false, max_length = 200 },
+                new { type = 5, name = "clear", description = "Admin only: remove the invite from YouTube replies", required = false } }
+        });
         // Keep discovery consistent across show configs using this application. Missing setup
         // is explained by the command instead of silently removing it from Discord's picker.
         commands.Add(new
@@ -1437,6 +1500,13 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
         const int maxAttempts = 4;
         HistoryRequestWindow history = null;
         var uri = new Uri(url);
+        var throttle = DiscordRestThrottle.ForBot(botToken);
+        var segments = uri.AbsolutePath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+        var botRequest = !uri.AbsolutePath.StartsWith("/api/v10/interactions/", StringComparison.Ordinal) &&
+            !uri.AbsolutePath.StartsWith("/api/v10/webhooks/", StringComparison.Ordinal);
+        var pinWindow = segments.Length == 7 && segments[2] == "channels" && segments[4] == "messages" && segments[5] == "pins"
+            ? throttle.Pins(segments[3]) : null;
+        if (pinWindow != null) await pinWindow.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         if (method == "GET" && uri.AbsolutePath.StartsWith("/api/v10/channels/", StringComparison.Ordinal) &&
             uri.AbsolutePath.EndsWith("/messages", StringComparison.Ordinal))
         {
@@ -1454,16 +1524,20 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
             for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (history != null)
+                while (true)
                 {
-                    var delay = history.NextRequest - DateTimeOffset.UtcNow;
+                    var allowed = botRequest ? throttle.AllowedAt(pinWindow) : DateTimeOffset.MinValue;
+                    if (history != null && history.NextRequest > allowed) allowed = history.NextRequest;
+                    var delay = allowed - DateTimeOffset.UtcNow;
+                    if (delay <= TimeSpan.Zero) break;
                     if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
                 }
                 var request = (HttpWebRequest)WebRequest.Create(url);
                 request.Method = method;
                 request.ContentType = "application/json";
                 request.UserAgent = "HBOxDiscordBot/1.0";
-                request.Headers[HttpRequestHeader.Authorization] = $"Bot {botToken}";
+                if (!uri.AbsolutePath.StartsWith("/api/v10/webhooks/", StringComparison.Ordinal))
+                    request.Headers[HttpRequestHeader.Authorization] = $"Bot {botToken}";
                 request.Timeout = 20000;
                 request.ReadWriteTimeout = 20000;
                 using var cancelRequest = cancellationToken.Register(() => request.Abort());
@@ -1480,6 +1554,8 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
                     else request.ContentLength = 0;
 
                     using var response = (HttpWebResponse)await request.GetResponseAsync().ConfigureAwait(false);
+                    throttle.ObservePinHeaders(pinWindow, DateTimeOffset.UtcNow,
+                        response.Headers["X-RateLimit-Remaining"], response.Headers["X-RateLimit-Reset-After"]);
                     if (history != null)
                         history.NextRequest = DateTimeOffset.UtcNow + DiscordRecapService.HistoryRequestDelay(
                             response.Headers["X-RateLimit-Remaining"], response.Headers["X-RateLimit-Reset-After"]);
@@ -1492,12 +1568,17 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
                     e.Response?.Dispose();
                     throw new OperationCanceledException(cancellationToken);
                 }
-                catch (WebException e) when (attempt < maxAttempts && DiscordRateLimit.TryGetRetryDelay(e, out var retryDelay))
+                catch (WebException e) when (DiscordRateLimit.TryGetRetryDelay(e, out var retryDelay))
                 {
+                    var global = e.Data["DiscordGlobalRateLimit"] is bool isGlobal && isGlobal;
+                    throttle.Pause(pinWindow, DateTimeOffset.UtcNow, retryDelay, global && botRequest);
+                    e.Data["DiscordRetryAfterSeconds"] = retryDelay.TotalSeconds;
+                    e.Data["DiscordHttpStatus"] = 429;
                     e.Response?.Dispose();
-                    Debug.LogWarning($"Discord REST rate-limited; retrying {method} in {retryDelay.TotalSeconds:0.##}s.");
+                    if (attempt == maxAttempts) throw;
+                    Debug.LogWarning($"Discord REST rate-limited; retrying {method} in {retryDelay.TotalSeconds:0.##}s (attempt {attempt + 1}/{maxAttempts}).");
                     if (history != null) history.NextRequest = DateTimeOffset.UtcNow + retryDelay;
-                    else await Task.Delay(retryDelay, cancellationToken).ConfigureAwait(false);
+                    else if (pinWindow == null && !(global && botRequest)) await Task.Delay(retryDelay, cancellationToken).ConfigureAwait(false);
                 }
                 catch (WebException e) when (attempt < maxAttempts && (method == "GET" || method == "PATCH") &&
                     (e.Status == WebExceptionStatus.ConnectFailure || e.Status == WebExceptionStatus.ReceiveFailure ||
@@ -1518,7 +1599,7 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
             }
             return null;
         }
-        finally { history?.Gate.Release(); }
+        finally { history?.Gate.Release(); pinWindow?.Gate.Release(); }
     }
 
     [Serializable]

@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 public sealed class YouTubeChatCluster
 {
@@ -15,6 +16,7 @@ public sealed class YouTubeChatCluster
     public bool processed;
     public int attempts;
     public DateTimeOffset nextAttemptAtUtc;
+    public string disposition;
 }
 
 // Sealed clusters and membership are durable before any LLM work. Open clusters are reconstructed from raw messages.
@@ -27,7 +29,13 @@ public sealed class YouTubeChatClusters
     private DateTimeOffset nextReviewAtUtc;
     public string Status { get; private set; } = "Cluster pitching disabled";
     public int PendingCount => clusters.Count(cluster => !cluster.processed);
-    public int ProcessedCount => clusters.Count(cluster => cluster.processed);
+    public int ProcessedCount => clusters.Count(cluster => cluster.processed && cluster.disposition != "reaction-only");
+    public int SkippedCount => clusters.Count(cluster => cluster.disposition == "reaction-only");
+    public string MessageStatus(YouTubeChatMessage message)
+    {
+        var cluster = clusters.FirstOrDefault(c => c.messageKeys.Contains(Key(message)));
+        return cluster == null ? "awaiting scene cluster" : cluster.processed ? "scene review processed" : "scene review pending";
+    }
 
     public YouTubeChatClusters(string root)
     {
@@ -51,10 +59,7 @@ public sealed class YouTubeChatClusters
 
     private void Write(string file, object value)
     {
-        Directory.CreateDirectory(root);
-        var path = Path.Combine(root, file);
-        File.WriteAllText(path + ".tmp", JsonConvert.SerializeObject(value, Formatting.Indented));
-        if (File.Exists(path)) File.Replace(path + ".tmp", path, null); else File.Move(path + ".tmp", path);
+        AtomicJsonFile.Write(Path.Combine(root, file), value);
     }
     private static string Key(YouTubeChatMessage message) => YouTubeChatStore.Identity(message.videoId + "\n" + message.id);
     private static DateTimeOffset Time(YouTubeChatMessage message) => DateTimeOffset.TryParse(message.publishedAt, out var published) && published <= message.receivedAtUtc ? published : message.receivedAtUtc;
@@ -69,7 +74,7 @@ public sealed class YouTubeChatClusters
     {
         if (!config.EnableChatIntake || !config.EnableChatPitches) return 0;
         var created = 0;
-        var eligible = messages.Where(message => !assigned.Contains(Key(message)) &&
+        var eligible = messages.Where(message => ChatIntentRouter.Classify(message.text) == ChatMessageIntent.Scene && !assigned.Contains(Key(message)) &&
             (admitted.Contains(Key(message)) || Time(message) >= now.AddMinutes(-config.ChatPitchLookbackMinutes))).ToArray();
         // Once admitted, an unfinished conversation must not age out during a long restart/outage.
         if (eligible.Any(message => !admitted.Contains(Key(message))))
@@ -122,6 +127,28 @@ public sealed class YouTubeChatClusters
     {
         var now = (clock ?? (() => DateTimeOffset.UtcNow))();
         if (!config.EnableChatIntake || !config.EnableChatPitches) { Status = "Cluster pitching disabled"; return; }
+        // Older builds sealed all chatter. Do not pitch that backlog after upgrading to intent routing.
+        foreach (var old in clusters.Where(c => !c.processed).ToArray())
+        {
+            var dialogue = JArray.Parse(old.source.selftext);
+            var scenes = dialogue.Where(line => ChatIntentRouter.Classify((string)line["text"]) == ChatMessageIntent.Scene).ToArray();
+            if (scenes.Length == dialogue.Count) continue;
+            if (scenes.Length > 0)
+            {
+                var trimmed = JsonConvert.DeserializeObject<YouTubeChatCluster>(JsonConvert.SerializeObject(old));
+                // Keep the original source identity so a retry cannot duplicate a previously posted poll.
+                trimmed.source.selftext = JsonConvert.SerializeObject(scenes);
+                trimmed.source.author = string.Join(", ", scenes.Select(line => (string)line["author"]).Distinct());
+                trimmed.source.title = "YouTube scene requests · " + scenes.Length + " message(s)";
+                if (trimmed.source.youtubeChat != null)
+                    trimmed.source.youtubeChat.messageIds = scenes.Select(line => (string)line["messageId"]).ToArray();
+                Write(trimmed.id + ".json", trimmed); clusters[clusters.IndexOf(old)] = trimmed;
+                continue;
+            }
+            var skipped = JsonConvert.DeserializeObject<YouTubeChatCluster>(JsonConvert.SerializeObject(old));
+            skipped.processed = true; skipped.disposition = "reaction-only";
+            Write(skipped.id + ".json", skipped); clusters[clusters.IndexOf(old)] = skipped;
+        }
         var cluster = clusters.Where(value => !value.processed && value.nextAttemptAtUtc <= now).OrderBy(value => value.createdAtUtc).FirstOrDefault();
         if (cluster == null) { Status = "Waiting for a conversation cluster"; return; }
         if (now < nextReviewAtUtc) { Status = "Waiting for the next pitch review slot"; return; }

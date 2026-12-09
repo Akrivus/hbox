@@ -28,6 +28,7 @@
     <Compile Include="../../Assets/Core/Integrations/ImageAttachmentService.cs" />
     <Compile Include="../../Assets/Core/Integrations/Sources/RedditImageAttachments.cs" />
     <Compile Include="../../Assets/Core/Integrations/Sources/DiscordSubmissionIntake.cs" />
+    <Compile Include="../../Assets/Core/Integrations/AtomicJsonFile.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordSubmissionMessage.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordReactionVotes.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordIdeaSubmission.cs" />

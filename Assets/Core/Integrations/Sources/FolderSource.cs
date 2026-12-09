@@ -11,6 +11,7 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
 {
     private static readonly object replaySnapshotLock = new object();
     private static readonly Dictionary<string, List<ReplayStatusRecord>> replaySnapshots = new Dictionary<string, List<ReplayStatusRecord>>(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, List<ReplayStatusRecord>> replayRatingSnapshots = new Dictionary<string, List<ReplayStatusRecord>>(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, List<ReplayStatusRecord>> beatEpisodeSnapshots = new Dictionary<string, List<ReplayStatusRecord>>(StringComparer.OrdinalIgnoreCase);
     private static readonly object instanceLock = new object();
     private static readonly Dictionary<string, FolderSource> instances = new Dictionary<string, FolderSource>(StringComparer.OrdinalIgnoreCase);
@@ -326,6 +327,7 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
         {
             entry.slug = chat.FileName;
             entry.title = chat.Title ?? chat.FileName ?? string.Empty;
+            entry.synopsis = chat.Synopsis ?? string.Empty;
             entry.generatedAt = DateTimeOffset.Now.ToString("O");
             entry.replayEligibleAt = entry.generatedAt;
             entry.source = chat.Idea?.Source ?? string.Empty;
@@ -344,6 +346,7 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
         {
             entry.slug = chat.FileName;
             entry.title = chat.Title ?? chat.FileName ?? string.Empty;
+            entry.synopsis = chat.Synopsis ?? string.Empty;
             entry.lastPlayedAt = now.ToString("O");
             entry.replayEligibleAt = now.AddMinutes(GetReplayCooldownMinutes()).ToString("O");
             entry.timesReplayed = Mathf.Max(0, entry.timesReplayed) + 1;
@@ -374,7 +377,10 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
                 instances.Remove(boundContext.Key);
         }
         lock (replaySnapshotLock)
+        {
             beatEpisodeSnapshots.Remove(boundContext.Key);
+            replayRatingSnapshots.Remove(boundContext.Key);
+        }
     }
 
     private string GetReplayDirectoryPath()
@@ -567,7 +573,8 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
 
         var path = GetReplayDirectoryPath();
         var now = DateTimeOffset.Now;
-        var snapshot = GetNextReplayCandidates(GetCandidateEntries(path))
+        var candidates = GetCandidateEntries(path).ToList();
+        var snapshot = GetNextReplayCandidates(candidates)
             .Select(e => BuildReplayStatusRecord(e, now))
             .Where(r => r != null)
             .Select((record, index) =>
@@ -580,6 +587,10 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
         lock (replaySnapshotLock)
         {
             replaySnapshots[boundContext.Key] = snapshot;
+            // Rating remains available for already-aired episodes while other episodes await playback.
+            replayRatingSnapshots[boundContext.Key] = RankReplayCandidates(candidates)
+                .Select(entry => BuildReplayStatusRecord(entry, now)).Where(record => record != null)
+                .Select((record, index) => { record.nextPlayOrder = index + 1; return record; }).ToList();
             // Editorial access includes older episodes excluded by playback's age window.
             beatEpisodeSnapshots[boundContext.Key] = manifest.entries
                 .Where(entry => File.Exists(GetChatPath(entry.slug)))
@@ -647,6 +658,7 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
         {
             slug = entry.slug,
             title = entry.title,
+            synopsis = entry.synopsis,
             channelKey = boundContext.Key,
             context = boundContext.Name,
             generatedAt = entry.generatedAt,
@@ -720,6 +732,24 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
         }
     }
 
+    public static IReadOnlyList<ReplayStatusRecord> GetReplayVotingCandidates()
+    {
+        lock (replaySnapshotLock)
+            return replayRatingSnapshots.Values.SelectMany(rows => rows).OrderBy(row => row.nextPlayOrder)
+                .ThenBy(row => row.context).ThenBy(row => row.channelKey).Select(CloneReplayStatusRecord).ToList();
+    }
+
+    public static ReplayStatusRecord ApplyReplayRating(string channelKey, string slug, int upDelta, int downDelta)
+    {
+        if (string.IsNullOrWhiteSpace(channelKey) || string.IsNullOrWhiteSpace(slug)) return null;
+        lock (instanceLock)
+        {
+            if (!instances.TryGetValue(channelKey, out var source) || !File.Exists(source.GetChatPath(slug)) ||
+                !source.manifest.entries.Any(entry => entry.slug == slug)) return null;
+            return source.ApplyVoteInternal(slug, upDelta, downDelta, "discord-private-rating", null);
+        }
+    }
+
     public static IReadOnlyList<ReplayStatusRecord> GetBeatEpisodes(string channelKey = null)
     {
         lock (replaySnapshotLock)
@@ -734,6 +764,7 @@ public class FolderSource : MonoBehaviour, IConfigurable<FolderConfigs>
         {
             slug = record.slug,
             title = record.title,
+            synopsis = record.synopsis,
             channelKey = record.channelKey,
             context = record.context,
             generatedAt = record.generatedAt,
@@ -837,6 +868,7 @@ public sealed class ReplayManifestEntry
 {
     public string slug;
     public string title;
+    public string synopsis;
     public string source;
     public string generatedAt;
     public string lastPlayedAt;
@@ -858,6 +890,7 @@ public sealed class ReplayStatusRecord
     public List<EpisodeRecording> recordings = new List<EpisodeRecording>();
     public string slug;
     public string title;
+    public string synopsis;
     public string channelKey;
     public string context;
     public string generatedAt;

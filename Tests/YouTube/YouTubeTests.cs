@@ -21,12 +21,13 @@ public static class YouTubeTests
         ["nextPageToken"] = next, ["pollingIntervalMillis"] = interval,
         ["items"] = new JArray(new JObject { ["id"] = id, ["snippet"] = new JObject {
             ["type"] = "textMessageEvent", ["publishedAt"] = "2026-12-06T12:00:00Z", ["textMessageDetails"] = new JObject { ["messageText"] = text } },
-            ["authorDetails"] = new JObject { ["channelId"] = "viewer-channel", ["displayName"] = "Viewer @everyone" } }) };
+            ["authorDetails"] = new JObject { ["channelId"] = "viewer-channel", ["displayName"] = "Viewer @everyone", ["profileImageUrl"] = "https://yt3.ggpht.com/viewer-photo" } }) };
     private static YouTubeConfigs Settings() => new YouTubeConfigs { EnableChatIntake = true, ApiKey = "private-test-key", ChatDiscordChannelId = "1234567890" };
 
     public static async Task Main()
     {
         await ClusterTests.Run();
+        await YouTubeReplyTests.Run();
         Directory.CreateDirectory(Root);
         foreach (var url in new[] { "https://www.youtube.com/watch?v=" + Video + "&t=2", "https://youtu.be/" + Video + "?si=x", "https://www.youtube.com/live/" + Video, "https://m.youtube.com/watch?v=" + Video, "https://youtube.com/embed/" + Video })
             Check(YouTubeChatClient.TryVideoId(url, out var id) && id == Video, "Supported stream URL.");
@@ -35,6 +36,14 @@ public static class YouTubeTests
         var invalid = Settings(); invalid.ChatPollIntervalSeconds = 5; Reject(invalid.ValidateChatIntake);
         invalid = Settings(); invalid.ChatDiscordChannelId = "#polbots"; Reject(invalid.ValidateChatIntake);
         new YouTubeConfigs().ValidateChatIntake(); checks++;
+        var productionSettings = Settings(); productionSettings.EnableChatPitches = true;
+        productionSettings.ChatClusterIdleSeconds = 30; productionSettings.ChatPitchMinimumIntervalSeconds = 120;
+        productionSettings.ChatPitchApprovalScore = 3; productionSettings.EnableChatReactions = true;
+        productionSettings.ValidateChatIntake(); checks++;
+        productionSettings.ChatPitchDiscordChannelId = " "; productionSettings.ValidateChatIntake(); checks++;
+        productionSettings.ChatPitchDiscordChannelId = "#raw-chat"; Reject(productionSettings.ValidateChatIntake);
+        Check(YouTubeConfigs.TryWebhookUrl("https://discord.com/api/webhooks/1234567890/fake-token", out var webhook) && webhook == "https://discord.com/api/v10/webhooks/1234567890/fake-token", "Copied Discord webhook URLs normalize to the supported API route.");
+        Check(!YouTubeConfigs.TryWebhookUrl("https://evil.example/api/webhooks/1234567890/token", out _) && !YouTubeConfigs.TryWebhookUrl("http://discord.com/api/webhooks/1234567890/token", out _), "Webhook credentials can only be sent to HTTPS Discord endpoints.");
         var registered = new[] { "polbots-default", "pbnn-default", "polbots-soccer-mode" };
         Check(new YouTubeConfigs().ChatPitchGeneratorSlug == "default", "Omitted pitch target defaults to active-scene resolution.");
         Check(YouTubeConfigs.ResolveGeneratorSlug("default", "pbnn", registered) == "pbnn-default", "Default resolves by active context, not the first loaded generator.");
@@ -50,6 +59,7 @@ public static class YouTubeTests
         api.Page["offlineAt"] = JValue.CreateNull();
         await collector.CollectAsync(settings, "https://youtu.be/" + Video, CancellationToken.None);
         Check(api.Resolves == 1 && api.Reads == 1 && store.Count == 1 && store.PendingCount == 1, "Collect and persist before delivery.");
+        Check(new YouTubeChatStore(path).Recent()[0].authorProfileImageUrl == "https://yt3.ggpht.com/viewer-photo", "Viewer avatar is captured and survives restart for webhook identity.");
         Check(store.Cursor.pageToken == "page-2" && store.Cursor.nextPollAtUtc == now.AddSeconds(60), "Commit token and conservative cadence.");
         await collector.CollectAsync(settings, "https://youtu.be/" + Video, CancellationToken.None);
         Check(api.Reads == 1, "Never poll before the scheduled time.");
@@ -80,6 +90,13 @@ public static class YouTubeTests
         now = restarted.Cursor.nextPollAtUtc; api.Failure = new YouTubeChatApiException(403, "quotaExceeded");
         await collector.CollectAsync(settings, "https://youtu.be/" + Video, CancellationToken.None);
         Check(restarted.Cursor.nextPollAtUtc == now.AddHours(1) && collector.CollectionStatus.Contains("quotaExceeded"), "Quota failures back off visibly.");
+        var recovered = new YouTubeChatCollector(new YouTubeChatStore(path), api, () => now);
+        var diagnostic = JObject.FromObject(recovered.LastError);
+        Check(recovered.CollectionStatus.Contains("quotaExceeded") && diagnostic.Value<string>("stage") == "read chat" && diagnostic.Value<int>("httpStatus") == 403, "API error cause and failing stage survive restart.");
+        Check(restarted.Cursor.nextPollAtUtc == now.AddHours(1), "Reading saved diagnostic state preserves server retry delay.");
+        recovered.RetryFailedRead(); api.Failure = null;
+        await recovered.CollectAsync(settings, "https://youtu.be/" + Video, CancellationToken.None);
+        Check(recovered.LastError == null && recovered.CollectionStatus == "Collecting YouTube chat", "Explicit retry runs a failed read promptly and clears resolved errors.");
         api.Failure = null; api.Page = Page("new-stream");
         await collector.CollectAsync(settings, "https://youtube.com/watch?v=ZYX98765432", CancellationToken.None);
         Check(restarted.Cursor.videoId == "ZYX98765432" && api.Resolves == 2 && restarted.Count == 4, "Changing /stream rebinds immediately despite prior backoff.");
@@ -94,6 +111,11 @@ public static class YouTubeTests
         var cancel = new CancellationTokenSource(); cancel.Cancel();
         try { await collector.CollectAsync(settings, "https://youtu.be/" + Video, cancel.Token); } catch (OperationCanceledException) { checks++; }
         api.Failure = null;
+        var resolutionFailure = new FakeClient { ResolveFailure = new YouTubeChatApiException(403, "forbidden", "API_KEY_SERVICE_BLOCKED") };
+        var diagnosisCollector = new YouTubeChatCollector(new YouTubeChatStore(Path.Combine(Root, "api-diagnosis")), resolutionFailure, () => now);
+        await diagnosisCollector.CollectAsync(Settings(), "https://youtu.be/" + Video, CancellationToken.None);
+        diagnostic = JObject.FromObject(diagnosisCollector.LastError);
+        Check(diagnostic.Value<string>("stage") == "resolve video" && diagnostic.Value<string>("detailReason") == "API_KEY_SERVICE_BLOCKED" && diagnostic.Value<string>("hint").Contains("YouTube Data API v3"), "Google service restriction gets a specific safe diagnostic before chat reading.");
 
         // Failure during message persistence must not advance the token past an unsaved request.
         var blockedPath = Path.Combine(Root, "blocked"); Directory.CreateDirectory(blockedPath); File.WriteAllText(Path.Combine(blockedPath, "messages"), "not a directory");
@@ -126,11 +148,20 @@ public static class YouTubeTests
     {
         var handler = new MockHttp(); using var client = new YouTubeChatClient(handler);
         handler.Body = "{\"items\":[{\"liveStreamingDetails\":{\"activeLiveChatId\":\"chat-id\"}}]}";
-        Check(await client.ResolveChatAsync(Video, "key&secret", CancellationToken.None) == "chat-id" && handler.LastUrl.Contains("key=key%26secret"), "Video lookup and encoded credential.");
+        Check(await client.ResolveChatAsync(Video, " key&secret \r\n", CancellationToken.None) == "chat-id" && handler.LastUrl.Contains("key=key%26secret"), "Video lookup trims pasted credential whitespace and encodes the key.");
+        handler.Body = "{\"items\":[]}";
+        try { await client.ResolveChatAsync(Video, "key", CancellationToken.None); throw new Exception("Expected missing video error."); }
+        catch (YouTubeChatApiException error) { Check(error.StatusCode == 404 && error.Reason == "videoNotFound", "Unavailable video is distinguished from a valid video without active chat."); }
         handler.Body = Page().ToString(); await client.ReadAsync("chat+/", "cursor&x", "key", CancellationToken.None);
         Check(handler.LastUrl.Contains("pageToken=cursor%26x") && handler.LastUrl.Contains("maxResults=2000"), "Continuation and bounded message batch.");
         handler.Status = HttpStatusCode.Forbidden; handler.Body = "{\"error\":{\"message\":\"DO NOT LOG private key\",\"errors\":[{\"reason\":\"keyInvalid\"}]}}";
         try { await client.ReadAsync("chat", null, "secret", CancellationToken.None); } catch (YouTubeChatApiException error) { Check(error.Reason == "keyInvalid" && !error.Message.Contains("private key"), "Errors expose reason codes only."); }
+        handler.Body = "{\"error\":{\"message\":\"DO_NOT_LEAK\",\"errors\":[{\"reason\":\"forbidden\"}],\"details\":[{\"reason\":\"API_KEY_HTTP_REFERRER_BLOCKED\",\"metadata\":{\"api_key\":\"DO_NOT_LEAK\"}}]}}";
+        try { await client.ReadAsync("chat", null, "secret", CancellationToken.None); throw new Exception("Expected restricted key error."); }
+        catch (YouTubeChatApiException error) { Check(error.DetailReason == "API_KEY_HTTP_REFERRER_BLOCKED" && !error.ToString().Contains("DO_NOT_LEAK") && YouTubeChatCollector.ErrorHint(error.DetailReason).Contains("browser-referrer"), "Structured Google restrictions are reported without error-message or metadata secrets."); }
+        handler.Status = HttpStatusCode.BadGateway; handler.Body = "<html>PRIVATE_PROXY_DETAILS</html>";
+        try { await client.ReadAsync("chat", null, "secret", CancellationToken.None); throw new Exception("Expected gateway error."); }
+        catch (YouTubeChatApiException error) { Check(error.StatusCode == 502 && error.Reason == "http502" && !error.ToString().Contains("PRIVATE_PROXY"), "Non-JSON gateway failures retain HTTP status without exposing their body."); }
     }
 
     private static Task RuntimeSetup()
@@ -144,15 +175,41 @@ public static class YouTubeTests
         Check(JObject.FromObject(YouTubeChatIntake.Snapshot).Value<bool>("enabled") && !JObject.FromObject(YouTubeChatIntake.Snapshot).ToString().Contains("private-test-key"), "Config reload enables intake and snapshot excludes credentials.");
         var stream = DiscordPremiereState.Open(Path.Combine(UnityEngine.Application.persistentDataPath, "hbox-discord-premieres.json"));
         stream.SetStreamUrl("https://youtu.be/" + Video);
+        ConfigManager.Config = Settings(); ConfigManager.Config.EnableChatPitches = true; ConfigManager.Config.ChatClusterIdleSeconds = 5;
+        ConfigManager.Refresh();
+        var invalidSnapshot = JObject.FromObject(YouTubeChatIntake.Snapshot);
+        Check(!invalidSnapshot.Value<bool>("enabled") && invalidSnapshot.Value<bool>("hasApiKey") && invalidSnapshot.Value<bool>("apiKeyStatusKnown") &&
+            invalidSnapshot.Value<string>("collectionStatus").Contains("ChatClusterIdleSeconds") && !invalidSnapshot.ToString().Contains("private-test-key"),
+            "Validation errors identify the field without falsely reporting the configured key missing or exposing it.");
+        ConfigManager.Config.ChatClusterIdleSeconds = 30; ConfigManager.Refresh();
+        Check(JObject.FromObject(YouTubeChatIntake.Snapshot).Value<bool>("enabled"), "Thirty-second cluster idle setting recovers intake on refresh.");
+        ConfigManager.Config.EnableChatTopicReplies = true; ConfigManager.Refresh();
+        var replySnapshot = JObject.FromObject(YouTubeChatIntake.Snapshot);
+        Check(replySnapshot.Value<bool>("enabled") && replySnapshot.Value<string>("topicReplyStatus").Contains("ChatReplyChannelId"),
+            "Invalid reply setup is visible without disabling existing intake or pitching.");
+        ConfigManager.Config.ChatReplyChannelId = "UCaaaaaaaaaaaaaaaaaaaaaa"; ConfigManager.Refresh();
+        Check(JObject.FromObject(YouTubeChatIntake.Snapshot).Value<string>("topicReplyStatus").Contains("Waiting for an active"),
+            "Correcting reply settings clears the reply-only setup error.");
         ConfigManager.Config = null; ConfigManager.Refresh();
         Check(!JObject.FromObject(YouTubeChatIntake.Snapshot).Value<bool>("enabled"), "Removing shared config disables on refresh.");
         Invoke("OnDestroy"); ConfigManager.Refresh(); checks++;
+        var runtimeStore = new YouTubeChatStore(Path.Combine(UnityEngine.Application.persistentDataPath, "youtube-chat"));
+        var nextRetry = DateTimeOffset.UtcNow.AddHours(1);
+        runtimeStore.SetCursor(new YouTubeChatCursor { videoId = Video, liveChatId = "chat", nextPollAtUtc = nextRetry,
+            errorReason = "quotaExceeded", errorStatusCode = 403, errorStage = "read chat" });
+        ConfigManager.Config = Settings(); runtime = new YouTubeChatIntake(); Invoke("Start");
+        var snapshot = JObject.FromObject(YouTubeChatIntake.Snapshot);
+        Check(snapshot["lastError"].Value<string>("reason") == "quotaExceeded" && new YouTubeChatStore(Path.Combine(UnityEngine.Application.persistentDataPath, "youtube-chat")).Cursor.nextPollAtUtc == nextRetry, "Runtime startup preserves persisted failure diagnostics and backoff despite loading a key for the first time.");
+        Check(snapshot.Value<bool>("configFound") && snapshot.Value<string>("configuredVideoId") == Video && snapshot.Value<string>("configPath").EndsWith("hbox.json"), "Runtime diagnostics identify the exact config file and stream video without returning credentials.");
+        ConfigManager.Refresh();
+        Check(new YouTubeChatStore(Path.Combine(UnityEngine.Application.persistentDataPath, "youtube-chat")).Cursor.nextPollAtUtc == default, "Admin refresh retries a known failure immediately without waiting for saved backoff.");
+        Invoke("OnDestroy");
         return Task.CompletedTask;
     }
     private sealed class FakeClient : IYouTubeChatClient
     {
-        public int Resolves, Reads; public string LastToken; public string ChatId = "chat-A"; public JObject Page = YouTubeTests.Page(); public Exception Failure;
-        public Task<string> ResolveChatAsync(string video, string key, CancellationToken token) { Resolves++; return Task.FromResult(ChatId); }
+        public int Resolves, Reads; public string LastToken; public string ChatId = "chat-A"; public JObject Page = YouTubeTests.Page(); public Exception Failure, ResolveFailure;
+        public Task<string> ResolveChatAsync(string video, string key, CancellationToken token) { Resolves++; if (ResolveFailure != null) throw ResolveFailure; return Task.FromResult(ChatId); }
         public Task<JObject> ReadAsync(string chat, string page, string key, CancellationToken token) { Reads++; LastToken = page; if (Failure != null) throw Failure; return Task.FromResult((JObject)Page.DeepClone()); }
     }
     private sealed class MockHttp : HttpMessageHandler

@@ -273,11 +273,13 @@ static class Tests
         var source = new WebSourceDocument { provider = "youtube", id = "cluster:stable", title = "A viewer conversation", author = "Two viewers",
             selftext = messages.ToString(), url = "https://www.youtube.com/watch?v=abcDEF_12-3", youtubeChat = new YouTubeChatClusterMetadata
             { videoId = "abcDEF_12-3", liveChatId = "chat", messageIds = Enumerable.Range(0, 8).Select(i => "message-" + i).ToArray() } };
-        var policy = new DiscordSubmissionChannelConfigs { GeneratorSlug = context.Generator.slug, PromptRoot = "YouTube Chat", PitchChannelId = "reviews",
+        var policy = new DiscordSubmissionChannelConfigs { GeneratorSlug = context.Generator.slug, PromptRoot = "YouTube Chat",
             PitchMinimumVotesToQueue = 2, PitchApprovalScore = 2 };
         var intake = new DiscordSubmissionIntake(context.Generator); var posts = DiscordManager.Posted;
         await intake.SubmitAsync(source, policy, () => true);
         Check(DiscordManager.Posted == posts + 1 && context.Generator.Ideas.Count == 0, "YouTube cluster becomes an evaluated pitch, never a direct episode");
+        Check(DiscordManager.LastContext == context.Key && DiscordManager.LastChannel == "#stream",
+            "YouTube pitch uses target generator's usual webhook channel and context through the normal publisher");
         Check(LLM.LastPrompt.Contains("TAIL_OF_CLUSTER"), "Both pitch generation and evaluation receive the complete bounded conversation beyond the old 4000-character limit");
         var candidate = PitchCandidateStore.GetPitchStatus(context.Key).Single();
         var embed = PitchDiscordPublisher.BuildEmbed(candidate);

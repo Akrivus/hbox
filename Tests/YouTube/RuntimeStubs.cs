@@ -18,5 +18,18 @@ public static class DiscordBotService
 {
     public static Task<bool> SubmitYouTubeClusterAsync(WebSourceDocument source, YouTubeConfigs config, CancellationToken token) => Task.FromResult(true);
     public static Task<string> SendYouTubeChatAsync(YouTubeChatMessage message, string channel, CancellationToken token) => Task.FromResult("receipt");
+    public static Task<string> SendYouTubeChatAsync(YouTubeChatMessage message, string channel, string webhook, CancellationToken token) => Task.FromResult("receipt");
 }
 public class ImageAttachment { }
+public sealed class YouTubeLiveReactions
+{
+    public YouTubeLiveReactions(string path) { }
+    public string Status => "Waiting";
+    public string LastOutcome => null;
+    public DateTimeOffset? LastAttemptAtUtc => null;
+    public int PlayedCount => 0;
+    public int ReservedCount => 0;
+    public string Outcome(YouTubeChatMessage message) => "waiting";
+    public Task ProcessAsync(System.Collections.Generic.IReadOnlyList<YouTubeChatMessage> messages, string video, string chat,
+        YouTubeConfigs config, CancellationToken token) => Task.CompletedTask;
+}

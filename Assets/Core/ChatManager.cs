@@ -53,6 +53,7 @@ public class ChatManager : MonoBehaviour
     public event Action OnResumed;
 
     public Chat NowPlaying { get; private set; }
+    public LiveReactionCoordinator LiveReactions { get; } = new LiveReactionCoordinator();
     public ChatManagerContext CurrentContext { get; private set; }
     public bool ReadyForAction { get; set; }
     public IDictionary<string, ChatManagerContext> Contexts => contexts;
@@ -231,8 +232,9 @@ public class ChatManager : MonoBehaviour
             SkipToEnd = false;
             lastPlayInterrupted = !completed;
             ReleaseActorVoiceClips();
+            if (chat != null) LiveReactions.Forget(chat);
             chat?.ReleaseRuntimeAudio();
-            DeleteNowPlayingMessage(chat);
+            UnpinNowPlayingMessage(chat);
             if (NowPlaying == chat)
                 NowPlaying = null;
 
@@ -259,6 +261,7 @@ public class ChatManager : MonoBehaviour
         if (!IsPlaybackCurrent(chat, expectedKey, generation))
             yield break;
 
+        LiveReactions.Prune(chat, DateTimeOffset.UtcNow);
         var node = chat.NextNode;
         if (node == null)
             yield break;
@@ -442,6 +445,8 @@ public class ChatManager : MonoBehaviour
         if (activeNode != node)
             yield break;
 
+        if (!SkipToEnd && IsPlaybackCurrent(chat, expectedKey, generation))
+            LiveReactions.RecordSpoken(chat, node, DateTimeOffset.UtcNow);
         activeNode = null;
         activeActor = null;
         if (!IsPlaybackCurrent(chat, expectedKey, generation))
@@ -1109,18 +1114,12 @@ public class ChatManager : MonoBehaviour
                 Description = chat.Synopsis
             });
 
-        if (!chat.NewEpisode)
+        DiscordManager.PutInQueue(streamChannel, message, posted =>
         {
-            DiscordManager.PutInQueue(streamChannel, message, posted =>
-            {
-                RecordNowPlayingMessage(chat, posted);
-                FolderSource.RecordDiscordMessage(chat.Key, chat.FileName, posted);
-                DiscordBotService.Instance?.AddDefaultReplayReactions(posted);
-            });
-            return;
-        }
-
-        DiscordManager.PutInQueue(streamChannel, message, posted => RecordNowPlayingMessage(chat, posted));
+            RecordNowPlayingMessage(chat, posted);
+            FolderSource.RecordDiscordMessage(chat.Key, chat.FileName, posted);
+            DiscordBotService.Instance?.AddDefaultReplayReactions(posted);
+        });
     }
 
     private void RecordNowPlayingMessage(Chat chat, DiscordPostedMessage message)
@@ -1132,7 +1131,7 @@ public class ChatManager : MonoBehaviour
         DiscordBotService.Instance?.PinNowPlayingMessage(message);
     }
 
-    private void DeleteNowPlayingMessage(Chat chat)
+    private void UnpinNowPlayingMessage(Chat chat)
     {
         if (chat == null || nowPlayingDiscordChat != chat)
             return;
@@ -1141,8 +1140,6 @@ public class ChatManager : MonoBehaviour
         if (nowPlayingDiscordMessage == null) return;
 
         DiscordBotService.Instance?.UnpinNowPlayingMessage(nowPlayingDiscordMessage);
-        var streamChannel = DiscordManager.GetStreamChannel(chat.ManagerContext);
-        DiscordManager.DeleteWebhookMessageForContext(chat.ManagerContext?.Key, streamChannel, nowPlayingDiscordMessage.id);
         nowPlayingDiscordMessage = null;
     }
 }

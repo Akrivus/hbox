@@ -22,6 +22,7 @@ public class DiscordManager : MonoBehaviour, IConfigurable<DiscordConfigs>
 
     public Dictionary<string, string> WebhookURLs { get; private set; }
     private ChatManagerContext managerContext;
+    private Action<object> configHandler;
 
     private static string url = "https://raw.githubusercontent.com/Akrivus/polbol/refs/heads/main/WWW/";
 
@@ -40,13 +41,15 @@ public class DiscordManager : MonoBehaviour, IConfigurable<DiscordConfigs>
 
     private void Start()
     {
-        managerContext = ChatManagerContext.Current;
-        managerContext.ConfigManager.RegisterConfig(typeof(DiscordConfigs), "discord", (_config) => Configure((DiscordConfigs)_config));
+        managerContext = GetComponentInParent<ChatManagerContext>() ?? ChatManagerContext.Current;
+        configHandler = config => Configure((DiscordConfigs)config);
+        managerContext.ConfigManager.RegisterConfig(typeof(DiscordConfigs), "discord", configHandler, this);
         Instance = this;
     }
 
     private void OnDestroy()
     {
+        managerContext?.ConfigManager?.UnregisterConfig("discord", configHandler);
         StopAllCoroutines();
     }
 
@@ -469,46 +472,6 @@ public class DiscordWebhook
         requestsRemaining = MaxRequestsPerWindow;
     }
 
-}
-
-public static class DiscordRateLimit
-{
-    public static bool TryGetRetryDelay(Exception error, out TimeSpan retryDelay)
-    {
-        retryDelay = TimeSpan.FromSeconds(1);
-        return error is WebException webException && TryGetRetryDelay(webException, out retryDelay);
-    }
-
-    public static bool TryGetRetryDelay(WebException exception, out TimeSpan retryDelay)
-    {
-        retryDelay = TimeSpan.FromSeconds(1);
-        if (exception?.Response is not HttpWebResponse response)
-            return false;
-        if ((int)response.StatusCode != 429)
-            return false;
-
-        if (double.TryParse(response.Headers["Retry-After"], NumberStyles.Float, CultureInfo.InvariantCulture, out var headerDelay))
-        {
-            retryDelay = TimeSpan.FromSeconds(Math.Max(0.25, headerDelay));
-            return true;
-        }
-
-        try
-        {
-            using var stream = response.GetResponseStream();
-            using var reader = new StreamReader(stream);
-            var body = reader.ReadToEnd();
-            var retryAfter = JObject.Parse(body).Value<double?>("retry_after");
-            if (retryAfter.HasValue)
-                retryDelay = TimeSpan.FromSeconds(Math.Max(0.25, retryAfter.Value));
-        }
-        catch
-        {
-            retryDelay = TimeSpan.FromSeconds(1);
-        }
-
-        return true;
-    }
 }
 
 public sealed class DiscordPostedMessage

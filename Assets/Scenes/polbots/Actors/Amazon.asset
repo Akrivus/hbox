@@ -38,7 +38,10 @@ MonoBehaviour:
   ColorScheme: 2B
   Costume: <:flag_amzn:1373697870808612934>
   Prefab: {fileID: 7815675331163640730, guid: e0fb36442ae3ba4449eb377e6f39017d, type: 3}
-  Voice: echo
+  Voice: Puck
+  VoiceInstructions: 
+  VoiceModel: 
+  VoiceLanguage: en-US
   SpeakingRate: 1
   Pitch: 1.0852088
   Volume: 1
@@ -49,3 +52,4 @@ MonoBehaviour:
   Color3: {r: 0.12941177, g: 0.1254902, b: 0.12941177, a: 1}
   DefaultSentiment: {fileID: 11400000, guid: 08672e6e2b9af0b42b3e90136d2c955f, type: 2}
   WordReplacementDictionary: []
+  ManagerContext: {fileID: 0}

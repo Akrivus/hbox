@@ -273,6 +273,7 @@ GameObject:
   - component: {fileID: 4947499421515438006}
   - component: {fileID: 864121083297646729}
   - component: {fileID: 585496039699653214}
+  - component: {fileID: 910345870000000001}
   m_Layer: 5
   m_Name: Link
   m_TagString: Untagged
@@ -2027,3 +2028,16 @@ RectTransform:
   m_CorrespondingSourceObject: {fileID: 8962010934072233688, guid: 338b70f7eb997f346a06ca8482f13946, type: 3}
   m_PrefabInstance: {fileID: 3608187741791688616}
   m_PrefabAsset: {fileID: 0}
+--- !u!114 &910345870000000001
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 2493895158145088457}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: c5e4cc7c3f264c81a0ab770b648b58f1, type: 3}
+  m_Name:
+  m_EditorClassIdentifier:
+  Label: {fileID: 585496039699653214}

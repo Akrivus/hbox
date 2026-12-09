@@ -14,6 +14,8 @@ static class Tests
         if (args.Contains("--youtube-only")) { await YouTubeRelayTests.Run(); return; }
         if (args.Contains("--runtime-only")) { await RuntimeCommandTests.Run(); return; }
         if (args.Contains("--private-votes-only")) { await PrivateVoteTests.Run(); return; }
+        if (args.Contains("--ratings-only")) { await ReplayRatingTests.Run(); return; }
+        if (args.Contains("--rate-limits-only")) { await DiscordRateLimitTests.Run(); await PinLifecycle(); Console.WriteLine($"{checks} pin lifecycle checks passed."); return; }
         if (args.Contains("--pins-only"))
         {
             await PinLifecycle();
@@ -21,6 +23,7 @@ static class Tests
             return;
         }
         await YouTubeRelayTests.Run();
+        await DiscordMentionTests.Run();
         SubmissionConfigCompatibility();
         var config = new DiscordConfigs { AdminUserIds = new[] { "admin" }, AdminRoleIds = new[] { "admin-role" }, BoosterRoleIds = new[] { "boost-role" } };
         var policy = new DiscordParticipationPolicy(config);
@@ -96,8 +99,10 @@ static class Tests
         await CommandSubmissionPolicy();
         await RecapTests.Run();
         await PinLifecycle();
+        await DiscordRateLimitTests.Run();
         await RuntimeCommandTests.Run();
         await PrivateVoteTests.Run();
+        await ReplayRatingTests.Run();
         Console.WriteLine($"{checks} Discord regression checks passed.");
     }
 
@@ -154,10 +159,23 @@ static class Tests
         DiscordBotService.UnpinPitchMessage(candidate);
         Check(!candidate.discordPinRemoved, "failed unpin is not acknowledged");
         DiscordBotService.UnpinPitchMessage(candidate);
+        Check(bot.Requests.Count(request => request == "DELETE:approved") == 1, "five-second sweeps cannot bypass cleanup backoff");
+        bot.Now = bot.Now.AddSeconds(31);
+        DiscordBotService.UnpinPitchMessage(candidate);
         Check(candidate.discordPinRemoved && bot.Requests.Count(request => request == "DELETE:approved") == 2, "failed pitch cleanup can retry and confirms only success");
         DiscordBotService.UnpinPitchMessage(candidate);
         Check(bot.Requests.Count(request => request == "DELETE:approved") == 2, "confirmed pitch cleanup is not repeatedly sent");
         Check(bot.Urls.All(url => url.Contains("/messages/pins/")), "pin operations use current Discord API endpoints");
+
+        candidate = new PitchCandidate { discordChannelId = "stream", discordMessageId = "limited", discordBotApplicationId = "retry-tests" };
+        bot.RateLimitSeconds = 120;
+        DiscordBotService.UnpinPitchMessage(candidate);
+        bot.Now = bot.Now.AddSeconds(31);
+        DiscordBotService.UnpinPitchMessage(candidate);
+        Check(bot.Requests.Count(request => request == "DELETE:limited") == 1 && !candidate.discordPinRemoved, "server Retry-After survives exhausted attempts and later sweeps");
+        bot.Now = bot.Now.AddSeconds(90); bot.RateLimitSeconds = 0;
+        DiscordBotService.UnpinPitchMessage(candidate);
+        Check(candidate.discordPinRemoved && bot.Requests.Count(request => request == "DELETE:limited") == 2, "cleanup resumes after cooldown and confirms success");
     }
 
     static void SubmissionConfigCompatibility()
@@ -400,6 +418,9 @@ sealed class PinBot : DiscordBotService
     public readonly List<string> Requests = new List<string>();
     public readonly List<string> Urls = new List<string>();
     public int FailUnpins;
+    public double RateLimitSeconds;
+    public DateTimeOffset Now = DateTimeOffset.UtcNow;
+    protected override DateTimeOffset UnpinTime => Now;
     public readonly TaskCompletionSource<bool> HoldPin = new TaskCompletionSource<bool>();
     public readonly TaskCompletionSource<bool> PinFinished = new TaskCompletionSource<bool>();
     protected override async Task SendRestRequestAsync(string url, string method, object payload = null)
@@ -407,6 +428,13 @@ sealed class PinBot : DiscordBotService
         Requests.Add(method + ":" + url.Split('/').Last());
         Urls.Add(url);
         if (method == "PUT") { await HoldPin.Task; PinFinished.TrySetResult(true); }
+        if (method == "DELETE" && RateLimitSeconds > 0)
+        {
+            var limited = new System.Net.WebException("HTTP 429");
+            limited.Data["DiscordRetryAfterSeconds"] = RateLimitSeconds;
+            limited.Data["DiscordHttpStatus"] = 429;
+            throw limited;
+        }
         if (method == "DELETE" && FailUnpins-- > 0) throw new IOException("temporary connection failure");
     }
 }

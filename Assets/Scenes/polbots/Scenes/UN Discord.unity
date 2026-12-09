@@ -587,6 +587,7 @@ GameObject:
   - component: {fileID: 489261814}
   - component: {fileID: 489261816}
   - component: {fileID: 489261815}
+  - component: {fileID: 910345870000000001}
   m_Layer: 5
   m_Name: Link
   m_TagString: Untagged
@@ -3557,6 +3558,19 @@ Transform:
   m_Children: []
   m_Father: {fileID: 1637941752795174507}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &910345870000000001
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 489261813}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: c5e4cc7c3f264c81a0ab770b648b58f1, type: 3}
+  m_Name:
+  m_EditorClassIdentifier:
+  Label: {fileID: 489261815}
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0

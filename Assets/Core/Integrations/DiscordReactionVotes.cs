@@ -58,6 +58,25 @@ public sealed class DiscordReactionVotes
         }
     }
 
+    public void ImportMessageVotes(string sourceChannel, string sourceMessage, string targetChannel, string targetMessage, string user)
+    {
+        if (string.IsNullOrWhiteSpace(sourceChannel) || string.IsNullOrWhiteSpace(sourceMessage)) return;
+        lock (sync)
+        {
+            var changed = false;
+            foreach (var direction in new[] { "Up", "Down" })
+            {
+                var target = $"{targetChannel}/{targetMessage}/{user}/{direction}";
+                if (!weights.ContainsKey(target) && weights.TryGetValue($"{sourceChannel}/{sourceMessage}/{user}/{direction}", out var weight))
+                {
+                    weights[target] = weight;
+                    changed = true;
+                }
+            }
+            if (changed) Save();
+        }
+    }
+
     // Buttons and original-message reactions share these entries, so each person is counted once.
     public bool Select(string channel, string message, string user, string choice, int weight, Func<int, int, bool> apply)
     {

@@ -142,6 +142,7 @@ public class DiscordWebhookMessage
 public class DiscordPostedMessage { public string id, channel_id; }
 public static class DiscordManager
 {
+    public static string LastContext, LastChannel;
     public static int Posted;
     public static bool DelayPost;
     public static Action<DiscordPostedMessage> PendingPost;
@@ -149,6 +150,7 @@ public static class DiscordManager
     public static void DeleteWebhookMessageForContext(string context, string channel, string id) { }
     public static void PutInQueueForContext(string context, string channel, DiscordWebhookMessage message, Action<DiscordPostedMessage> callback)
     {
+        LastContext = context; LastChannel = channel;
         Posted++;
         if (DelayPost) PendingPost = callback;
         else callback(new DiscordPostedMessage { id = "message-" + Posted, channel_id = "channel" });

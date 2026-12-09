@@ -1179,7 +1179,13 @@
 						<section class="card">
 							<div class="card-head"><h2>YouTube Chat Inbox</h2><span class="muted">Saved viewer messages</span></div>
 							<p id="youtube-chat-status" class="muted">Loading collector status…</p>
+							<p id="youtube-chat-diagnostics" class="muted"></p>
+							<p id="youtube-topic-reply-status" class="muted"></p>
 							<div id="youtube-chat-feed" class="feed tall"></div>
+						</section>
+						<section class="card">
+							<div class="card-head"><h2>Discord Mention Activity</h2><span class="muted">Live audience reactions</span></div>
+							<p id="discord-reaction-status" class="muted">Loading mention activity…</p>
 						</section>
 					</div>
 				</div>
@@ -2847,18 +2853,38 @@
 				const res = await fetch('/api/youtube/chat', { cache: 'no-store' });
 				if (!res.ok) throw new Error(`YouTube chat inbox: HTTP ${res.status}`);
 				const data = await res.json();
-				document.getElementById('youtube-chat-status').textContent = `${data.collectionStatus || 'Disabled'} · ${data.pendingCount || 0} pending · ${data.savedCount || 0} saved${data.deliveryStatus ? ' · ' + data.deliveryStatus : ''}${data.pitchStatus ? ' · ' + data.pitchStatus + ' · ' + (data.pendingClusters || 0) + ' clusters awaiting review' : ''}`;
+				document.getElementById('youtube-chat-status').textContent = `${data.collectionStatus || 'Disabled'} · ${data.pendingCount || 0} pending · ${data.savedCount || 0} saved${data.deliveryStatus ? ' · ' + data.deliveryStatus : ''}${data.pitchStatus ? ' · ' + data.pitchStatus + ' · ' + (data.pendingClusters || 0) + ' clusters awaiting review' : ''}${data.reactionStatus ? ' · ' + data.reactionStatus + ' · ' + (data.performedReactions || 0) + ' audience reactions performed' : ''}${data.reactionOutcome && data.reactionOutcome !== data.reactionStatus ? ' · Last reaction: ' + data.reactionOutcome : ''}`;
+				const diagnostics = [];
+				if (data.configPath) diagnostics.push(`Config: ${data.configPath} (${data.configFound ? 'youtube block found' : 'youtube block missing'})`);
+				if (data.configFound) diagnostics.push(data.apiKeyStatusKnown === false ? 'API key status unavailable' : data.hasApiKey ? 'API key configured' : 'API key missing');
+				if (data.streamUrlConfigured === false) diagnostics.push('No /stream URL saved on this machine');
+				else if (data.supportedStreamUrl === false) diagnostics.push('/stream must be a broadcast video URL, not a channel /@handle/live link');
+				if (data.configuredVideoId) diagnostics.push(`Configured video: ${data.configuredVideoId}`);
+				if (data.lastError && data.enabled) diagnostics.push(`${data.lastError.stage || 'API request'}${data.lastError.httpStatus ? ' · HTTP ' + data.lastError.httpStatus : ''}: ${data.lastError.hint || data.lastError.reason}`);
+				document.getElementById('youtube-chat-diagnostics').textContent = diagnostics.join(' · ');
+				document.getElementById('youtube-topic-reply-status').textContent = `${data.topicReplyStatus || 'Topic replies disabled'} · ${data.topicRepliesSent || 0} acknowledgments sent`;
 				const feed = document.getElementById('youtube-chat-feed');
 				feed.innerHTML = (data.messages || []).map(message => `<div class="feed-item">
 					<div class="feed-head"><span>${escapeHtml(message.authorName || 'YouTube viewer')}</span><span>${escapeHtml(formatTime(message.publishedAt || message.receivedAtUtc))}</span></div>
 					<div class="feed-copy" style="white-space:pre-wrap">${escapeHtml(message.text || '')}</div>
 					<div class="muted">${escapeHtml(message.discordMessageId ? 'Sent to Discord' : message.deliveryError || 'Waiting for Discord delivery')}</div>
+					${message.intent ? `<div class="muted">${escapeHtml(message.intent === 'scene' ? 'Scene pitch' : message.intent === 'reaction' ? 'Quick reaction' : 'Ignored')} · ${escapeHtml(message.onAirOutcome || 'waiting')}</div>` : ''}
+					${message.topicReplyOutcome && message.topicReplyOutcome !== 'not replied' ? `<div class="muted">YouTube reply: ${escapeHtml(message.topicReplyOutcome)}</div>` : ''}
 				</div>`).join('') || '<div class="feed-item"><div class="feed-copy">No saved YouTube messages yet.</div></div>';
+			}
+
+			async function loadDiscordReactions() {
+				const res = await fetch('/api/discord/reactions', { cache: 'no-store' });
+				if (!res.ok) throw new Error(`Discord mention activity: HTTP ${res.status}`);
+				const rows = await res.json();
+				document.getElementById('discord-reaction-status').textContent = (rows || []).map(row =>
+					`Bot ${row.botUserId}: ${row.status || 'Waiting'} · ${row.receivedCount || 0} recent mentions${row.lastOutcome ? ' · Last reaction: ' + row.lastOutcome : ''}${row.scenePitchOutcome ? ' · Scene review: ' + row.scenePitchOutcome : ''}`
+				).join(' · ') || 'No Discord mention activity yet.';
 			}
 
 			async function refreshTelemetry(silent = false) {
 				try {
-					await Promise.all([loadEvents(), loadEpisodes(), loadPitches(), loadReplays(), loadMemory(), loadUsage(), loadYouTubeChat()]);
+					await Promise.all([loadEvents(), loadEpisodes(), loadPitches(), loadReplays(), loadMemory(), loadUsage(), loadYouTubeChat(), loadDiscordReactions()]);
 				} catch (err) {
 					if (!silent)
 						setStatus(`Telemetry refresh failed: ${err.message}`, true);

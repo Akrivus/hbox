@@ -40,7 +40,10 @@ MonoBehaviour:
   ColorScheme: 1A
   Costume: <:flag_x:1373697902974734387>
   Prefab: {fileID: 7815675331163640730, guid: e0fb36442ae3ba4449eb377e6f39017d, type: 3}
-  Voice: ash
+  Voice: Charon
+  VoiceInstructions: 
+  VoiceModel: 
+  VoiceLanguage: en-US
   SpeakingRate: 1
   Pitch: 1.0078051
   Volume: 2
@@ -51,3 +54,4 @@ MonoBehaviour:
   Color3: {r: 0.96862745, g: 0.96862745, b: 0.96862745, a: 1}
   DefaultSentiment: {fileID: 11400000, guid: 08672e6e2b9af0b42b3e90136d2c955f, type: 2}
   WordReplacementDictionary: []
+  ManagerContext: {fileID: 0}

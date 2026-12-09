@@ -13,7 +13,7 @@ static class ClusterTests
     private static void Check(bool condition, string label) { if (!condition) throw new Exception(label); checks++; }
     private static YouTubeConfigs Config() => new YouTubeConfigs { EnableChatIntake = true, EnableChatPitches = true, ChatDiscordChannelId = "1234567890" };
     private static YouTubeChatMessage Message(string id, int secondsAgo, string text = "Can Honduras join?", string chat = "chat-A", string video = "abcDEF_12-3") => new YouTubeChatMessage
-    { id = id, videoId = video, liveChatId = chat, authorName = "Viewer " + id, authorChannelId = "author-" + id, text = text, publishedAt = Now.AddSeconds(-secondsAgo).ToString("O"), receivedAtUtc = Now };
+    { id = id, videoId = video, liveChatId = chat, authorName = "Viewer " + id, authorChannelId = "author-" + id, text = "!scene " + text, publishedAt = Now.AddSeconds(-secondsAgo).ToString("O"), receivedAtUtc = Now };
     private static YouTubeChatCluster[] Files(string directory) => Directory.GetFiles(directory, "*.json").Where(path => Path.GetFileName(path) != "cadence.json" && Path.GetFileName(path) != "admitted.json")
         .Select(path => Newtonsoft.Json.JsonConvert.DeserializeObject<YouTubeChatCluster>(File.ReadAllText(path))).ToArray();
 
@@ -61,7 +61,7 @@ static class ClusterTests
         var longMessages = Enumerable.Range(1, 30).Select(n => Message(n.ToString(), 180 + n, new string('x', 2000))).ToArray();
         engine.Form(longMessages, config, Now);
         Check(Files(path).All(value => value.source.selftext.Length <= 12000) && Files(path).Sum(value => value.messageKeys.Length) == 30, "Prompt size caps split clusters without dropping messages.");
-        Check(JArray.Parse(Files(path)[0].source.selftext)[0].Value<bool>("truncated") && longMessages[0].text.Length == 2000, "Pitch truncation is explicit and never changes raw archived messages.");
+        Check(JArray.Parse(Files(path)[0].source.selftext)[0].Value<bool>("truncated") && longMessages[0].text.Length == 2007, "Pitch truncation is explicit and never changes raw archived messages.");
         path = Path.Combine(Root, "old"); engine = new YouTubeChatClusters(path);
         Check(engine.Form(new[] { Message("old", 7200) }, config, Now) == 0, "Lookback prevents automatic pitching of the entire historical archive.");
         config.EnableChatPitches = false;
@@ -76,6 +76,27 @@ static class ClusterTests
         path = Path.Combine(Root, "exception"); engine = new YouTubeChatClusters(path); engine.Form(new[] { Message("retry", 180) }, config, Now);
         await engine.ReviewAsync(config, (s,c,t) => throw new IOException("fake failure"), () => true, CancellationToken.None, () => Now);
         Check(engine.PendingCount == 1 && Files(path).Single().attempts == 1, "Generation or publication exceptions persist retry state.");
+        path = Path.Combine(Root, "intent"); engine = new YouTubeChatClusters(path);
+        var chatter = Message("chatter", 180); chatter.text = "DO YOU GUYS FART";
+        var request = Message("scene", 180, "Make a scene where France debates Britain");
+        Check(engine.Form(new[] { chatter, request }, config, Now) == 1 && Files(path).Single().messageKeys.Length == 1 &&
+            !Files(path).Single().source.selftext.Contains("FART"), "Normal chatter never enters full-scene clusters");
+        var oldFile = Directory.GetFiles(path, "*.json").Single(file => Path.GetFileName(file) != "admitted.json");
+        var legacy = Files(path).Single(); var oldBody = JArray.Parse(legacy.source.selftext); oldBody[0]["text"] = "DO YOU GUYS FART";
+        legacy.source.selftext = oldBody.ToString(); File.WriteAllText(oldFile, Newtonsoft.Json.JsonConvert.SerializeObject(legacy));
+        engine = new YouTubeChatClusters(path); var legacyCalls = 0;
+        await engine.ReviewAsync(config, (s,c,t) => { legacyCalls++; return Task.FromResult(true); }, () => true, CancellationToken.None, () => Now);
+        Check(legacyCalls == 0 && engine.SkippedCount == 1 && engine.PendingCount == 0, "Old sealed chatter is not pitched after intent-routing upgrade");
+        path = Path.Combine(Root, "mixed-legacy"); engine = new YouTubeChatClusters(path); engine.Form(new[] { request }, config, Now);
+        legacy = Files(path).Single(); oldBody = JArray.Parse(legacy.source.selftext);
+        oldBody.Add(new JObject { ["messageId"] = "old-chatter", ["author"] = "Another viewer", ["text"] = "DO YOU GUYS FART" });
+        legacy.source.selftext = oldBody.ToString(); var originalIdentity = legacy.source.id;
+        File.WriteAllText(Path.Combine(path, legacy.id + ".json"), Newtonsoft.Json.JsonConvert.SerializeObject(legacy));
+        engine = new YouTubeChatClusters(path);
+        await engine.ReviewAsync(config, (s,c,t) => {
+            Check(s.id == originalIdentity && !s.selftext.Contains("FART") && s.youtubeChat.messageIds.Length == 1,
+                "Mixed legacy clusters trim chatter without changing pitch deduplication identity"); return Task.FromResult(true);
+        }, () => true, CancellationToken.None, () => Now);
         Console.WriteLine($"PASS: {checks} YouTube cluster grouping, source, persistence, cadence and retry checks.");
     }
 }

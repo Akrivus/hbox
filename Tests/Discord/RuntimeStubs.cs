@@ -5,7 +5,25 @@ using System.Threading;
 using System.Threading.Tasks;
 namespace UnityEngine
 {
-    public class MonoBehaviour { public void StartCoroutine(System.Collections.IEnumerator routine) { } }
+    public class Object
+    {
+        public bool Destroyed;
+        public static bool operator ==(Object left, Object right)
+        {
+            var leftNull = ReferenceEquals(left, null) || left.Destroyed;
+            var rightNull = ReferenceEquals(right, null) || right.Destroyed;
+            return leftNull || rightNull ? leftNull && rightNull : ReferenceEquals(left, right);
+        }
+        public static bool operator !=(Object left, Object right) => !(left == right);
+        public override bool Equals(object other) => ReferenceEquals(this, other);
+        public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
+    }
+    public class MonoBehaviour : Object
+    {
+        public object Parent;
+        public T GetComponentInParent<T>() where T : class => Parent as T;
+        public void StartCoroutine(System.Collections.IEnumerator routine) { }
+    }
     public class WaitForEndOfFrame { }
     public static class Mathf { public static int Max(int a, int b) => Math.Max(a, b); }
     public static class Debug
@@ -21,6 +39,10 @@ namespace UnityEngine
         public static void Quit() { }
     }
     public static class SystemInfo { public static string operatingSystemFamily => "Test"; }
+}
+namespace TMPro
+{
+    public class TMP_Text : UnityEngine.Object { public string text; }
 }
 namespace Utilities.WebSockets
 {
@@ -52,19 +74,62 @@ namespace Utilities.WebSockets
 }
 public class ChatManagerContext
 {
+    public string Key = "polbots";
     public static ChatManagerContext Current = new ChatManagerContext();
     public ConfigManager ConfigManager = new ConfigManager();
+}
+public class ChatManager
+{
+    public static ChatManager Instance = new ChatManager();
+    public ChatManagerContext CurrentContext = new ChatManagerContext();
+}
+public sealed class DiscordLiveReactionRuntime
+{
+    public static void RefreshSnapshot() { }
+    public static readonly System.Collections.Generic.List<LiveReactionMessage> Captured = new System.Collections.Generic.List<LiveReactionMessage>();
+    public static DiscordLiveReactionRuntime Open(string botId) => new DiscordLiveReactionRuntime();
+    public bool Capture(LiveReactionMessage message, string contextKey)
+    {
+        if (string.IsNullOrWhiteSpace(contextKey) || Captured.Exists(row => row.id == message.id && row.conversationId == message.conversationId)) return false;
+        message.contextKey = contextKey; Captured.Add(message); return true;
+    }
+    public void Tick(DiscordLiveReactionConfigs settings, CancellationToken token, Func<bool> current,
+        Func<LiveReactionMessage, CancellationToken, Task<bool>> submitScene = null) { }
+    public void FailStorage() { }
 }
 public class DiscordPostedMessage { public string id; public string channel_id; }
 public class DiscordMessageRef { }
 public class ReplayDiscordBinding { public string channelKey = "test"; public string slug = "replay"; }
-public class ReplayStatusRecord { public int upVotes; public int downVotes; public int voteScore => upVotes - downVotes; }
+public class ReplayStatusRecord
+{
+    public string channelKey, slug, title, context, synopsis, discordChannelId, discordMessageId;
+    public int timesReplayed;
+    public bool eligibleNow;
+    public int upVotes; public int downVotes; public int voteScore => upVotes - downVotes;
+}
 public static class FolderSource
 {
     public static ReplayStatusRecord Counts = new ReplayStatusRecord();
-    public static ReplayDiscordBinding FindReplayByDiscordMessage(string message, string channel) => message == "replay" ? new ReplayDiscordBinding() : null;
+    public static readonly System.Collections.Generic.List<ReplayStatusRecord> RatingCandidates = new System.Collections.Generic.List<ReplayStatusRecord>();
+    public static System.Collections.Generic.IReadOnlyList<ReplayStatusRecord> GetReplayVotingCandidates() => RatingCandidates;
+    public static ReplayStatusRecord ApplyReplayRating(string channel, string slug, int up, int down)
+    {
+        var row = RatingCandidates.Find(candidate => candidate.channelKey == channel && candidate.slug == slug);
+        if (row == null) return null;
+        row.upVotes = Math.Max(0, row.upVotes + up); row.downVotes = Math.Max(0, row.downVotes + down);
+        return row;
+    }
+    public static ReplayDiscordBinding FindReplayByDiscordMessage(string message, string channel)
+    {
+        var row = RatingCandidates.Find(candidate => candidate.discordMessageId == message && candidate.discordChannelId == channel);
+        return row != null ? new ReplayDiscordBinding { channelKey = row.channelKey, slug = row.slug } : message == "replay" ? new ReplayDiscordBinding() : null;
+    }
     public static ReplayStatusRecord ApplyVote(string channel, string slug, int up, int down, string source, string message)
-    { Counts.upVotes += up; Counts.downVotes += down; return Counts; }
+    {
+        var row = RatingCandidates.Find(candidate => candidate.channelKey == channel && candidate.slug == slug);
+        if (row != null) return ApplyReplayRating(channel, slug, up, down);
+        Counts.upVotes += up; Counts.downVotes += down; return Counts;
+    }
 }
 public enum PitchStatus { Draft, PostedForVote, Approved, Rejected, Expired, QueuedAsIdea }
 public class PitchCandidate
@@ -135,10 +200,6 @@ public static class ServerSource
         Ideas.Add(idea);
         return true;
     }
-}
-public static class DiscordRateLimit
-{
-    public static bool TryGetRetryDelay(WebException error, out TimeSpan delay) { delay = default; return false; }
 }
 public static class DeploymentDrain
 {

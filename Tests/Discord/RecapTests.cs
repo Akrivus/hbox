@@ -123,6 +123,7 @@ static class RecapTests
             !File.Exists(Path.Combine(root, "discord-recaps", "1-polbots-765.json.usage")), "pending reports use no cooldown or model quota");
         await EpisodeReportTests.Run(root);
         UsageChecks(store, now);
+        await PersistenceChecks(root, now);
         bot = Bot(new DiscordConfigs()); bot.History = source;
         var limitedUser = Payload("6h"); limitedUser["member"]["user"]["id"] = "44";
         await Command(bot, limitedUser);
@@ -241,6 +242,74 @@ static class RecapTests
             "Phoenix midnight resets quota but preserves active cooldown");
         Check(store.TryBeginRequest("7-8-13", midnight.AddMinutes(5), 1, 300, out _) &&
             store.TryReserveGeneration("7-8-13", midnight.AddMinutes(5), 1, out _), "new Phoenix day restores quota");
+    }
+
+    private static async Task PersistenceChecks(string root, DateTimeOffset now)
+    {
+        var directory = Path.Combine(root, "recap-persistence");
+        const string key = "7-polbots-999";
+        var store = new DiscordRecapService(directory);
+        store.Save(key, now.AddHours(-1), "Previous checkpoint");
+        store.SavePending(key, now, "Previous pending bulletin");
+        Check(store.TryBeginRequest(key, now, 1, 0, out _), "Persistence fixture starts with unused model quota");
+        int replacements = 0; var waits = new List<int>();
+        var retrying = new DiscordRecapService(directory, (path, value) =>
+        {
+            var original = File.ReadAllText(path); var attempts = 0;
+            AtomicJsonFile.Write(path, value, (temporary, destination, backup) =>
+            {
+                replacements++; attempts++;
+                if (attempts <= 2)
+                {
+                    Check(File.ReadAllText(destination) == original, "Transient replacement failure preserves complete previous JSON");
+                    throw new IOException("Unable to remove the file to be replaced.", unchecked((int)0x80070497));
+                }
+                File.Replace(temporary, destination, backup);
+            }, waits.Add);
+        });
+        retrying.Save(key, now, "New checkpoint");
+        retrying.SavePending(key, now.AddMinutes(1), "New pending bulletin");
+        Check(retrying.TryReserveGeneration(key, now, 1, out _), "Usage write retries the reproduced Windows replacement error");
+        var reloaded = new DiscordRecapService(directory);
+        Check(replacements >= 9 && waits.Count >= 6 && waits.All(wait => wait >= 20 && wait <= 320) &&
+            reloaded.Load(key).Bulletin == "New checkpoint" && reloaded.LoadPending(key).Bulletin == "New pending bulletin",
+            "Usage, checkpoints and pending bulletins all recover from transient locks and survive restart");
+        Check(!reloaded.TryReserveGeneration(key, now, 1, out var quota) && quota.Contains("1/1"),
+            "Retrying the disk commit never reserves a model generation more than once");
+
+        var checkpointPath = Path.Combine(directory, key + ".json");
+        var checkpointBefore = File.ReadAllText(checkpointPath);
+        var pendingBefore = reloaded.LoadPending(key);
+        int failures = 0; waits.Clear();
+        var permanentlyLocked = new DiscordRecapService(directory, (path, value) => AtomicJsonFile.Write(path, value,
+            (temporary, destination, backup) => { failures++; throw new IOException("Sharing violation", unchecked((int)0x80070020)); }, waits.Add));
+        try { permanentlyLocked.CommitPending(key, pendingBefore); throw new Exception("Expected exhausted replacement attempts"); }
+        catch (IOException) { checks++; }
+        Check(failures == 6 && waits.Sum() == 620 && File.ReadAllText(checkpointPath) == checkpointBefore && reloaded.LoadPending(key) != null,
+            "Exhausted bounded retries retain both previous checkpoint and recoverable pending bulletin");
+        reloaded.CommitPending(key, pendingBefore);
+        Check(reloaded.Load(key).Bulletin == "New pending bulletin" && reloaded.LoadPending(key) == null,
+            "Pending bulletin can commit after the lock clears");
+
+        failures = 0; waits.Clear();
+        var committed = File.ReadAllText(checkpointPath);
+        try
+        {
+            AtomicJsonFile.Write(checkpointPath, new { invalid = "must not replace checkpoint" },
+                (temporary, destination, backup) => { failures++; throw new IOException("Disk full", unchecked((int)0x80070070)); }, waits.Add);
+            throw new Exception("Expected permanent disk failure");
+        }
+        catch (IOException) { checks++; }
+        Check(failures == 1 && waits.Count == 0 && File.ReadAllText(checkpointPath) == committed,
+            "Permanent disk errors fail immediately without deleting or truncating the last checkpoint");
+
+        using (var reader = new FileStream(checkpointPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            var release = Task.Run(async () => { await Task.Delay(60); reader.Dispose(); });
+            store.Save(key, now.AddMinutes(2), "After real reader lock");
+            await release;
+        }
+        Check(store.Load(key).Bulletin == "After real reader lock", "Actual Windows reader lock clears without losing the recap write");
     }
 
     private static async Task ReplyWindowChecks()

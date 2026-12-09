@@ -1,0 +1,17 @@
+C:\Users\akriv\Desktop\HBOx\Temp\LiveReactionTests\bin\net10.0\LiveReactionTests.exe
+C:\Users\akriv\Desktop\HBOx\Temp\LiveReactionTests\bin\net10.0\LiveReactionTests.deps.json
+C:\Users\akriv\Desktop\HBOx\Temp\LiveReactionTests\bin\net10.0\LiveReactionTests.runtimeconfig.json
+C:\Users\akriv\Desktop\HBOx\Temp\LiveReactionTests\bin\net10.0\LiveReactionTests.dll
+C:\Users\akriv\Desktop\HBOx\Temp\LiveReactionTests\bin\net10.0\LiveReactionTests.pdb
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\LiveReactionTests.csproj.AssemblyReference.cache
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\LiveReactionTests.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\LiveReactionTests.AssemblyInfoInputs.cache
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\LiveReactionTests.AssemblyInfo.cs
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\LiveReactionTests.csproj.CoreCompileInputs.cache
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\LiveReactionTests.sourcelink.json
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\LiveReac.80BB66E6.Up2Date
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\LiveReactionTests.dll
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\refint\LiveReactionTests.dll
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\LiveReactionTests.pdb
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\LiveReactionTests.genruntimeconfig.cache
+C:\Users\akriv\Desktop\HBOx\Tests\LiveReactions\obj\Debug\net10.0\ref\LiveReactionTests.dll

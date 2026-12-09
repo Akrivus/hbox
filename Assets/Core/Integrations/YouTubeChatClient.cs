@@ -17,8 +17,9 @@ public sealed class YouTubeChatApiException : Exception
 {
     public readonly string Reason;
     public readonly int StatusCode;
-    public YouTubeChatApiException(int status, string reason) : base("YouTube API: " + reason)
-    { StatusCode = status; Reason = reason; }
+    public readonly string DetailReason;
+    public YouTubeChatApiException(int status, string reason, string detailReason = null) : base("YouTube API: " + reason)
+    { StatusCode = status; Reason = reason; DetailReason = detailReason; }
 }
 
 public sealed class YouTubeChatClient : IYouTubeChatClient, IDisposable
@@ -30,6 +31,9 @@ public sealed class YouTubeChatClient : IYouTubeChatClient, IDisposable
     public async Task<string> ResolveChatAsync(string videoId, string apiKey, CancellationToken token)
     {
         var page = await GetAsync("videos?part=liveStreamingDetails&id=" + Uri.EscapeDataString(videoId), apiKey, token);
+        if (!(page["items"] is JArray items)) throw new InvalidDataException("YouTube video response did not contain a video list.");
+        if (items.Count == 0)
+            throw new YouTubeChatApiException(404, "videoNotFound");
         return (string)page["items"]?.First?["liveStreamingDetails"]?["activeLiveChatId"];
     }
 
@@ -40,17 +44,28 @@ public sealed class YouTubeChatClient : IYouTubeChatClient, IDisposable
     private async Task<JObject> GetAsync(string path, string apiKey, CancellationToken token)
     {
         // Never expose the request URI or Google's raw error message in diagnostics: either can contain a key.
-        using (var response = await http.GetAsync("https://www.googleapis.com/youtube/v3/" + path + "&key=" + Uri.EscapeDataString(apiKey), token))
+        using (var response = await http.GetAsync("https://www.googleapis.com/youtube/v3/" + path + "&key=" + Uri.EscapeDataString(apiKey.Trim()), token))
         {
             var body = await response.Content.ReadAsStringAsync();
             JObject json;
-            using (var reader = new JsonTextReader(new StringReader(body)) { DateParseHandling = DateParseHandling.None, MaxDepth = 64 })
-                json = JObject.Load(reader);
+            try
+            {
+                using (var reader = new JsonTextReader(new StringReader(body)) { DateParseHandling = DateParseHandling.None, MaxDepth = 64 })
+                    json = JObject.Load(reader);
+            }
+            catch (JsonException) when (!response.IsSuccessStatusCode)
+            { throw new YouTubeChatApiException((int)response.StatusCode, "http" + (int)response.StatusCode); }
             if (!response.IsSuccessStatusCode)
             {
                 var reason = (string)json["error"]?["errors"]?.First?["reason"] ?? "http" + (int)response.StatusCode;
                 if (!Regex.IsMatch(reason, "^[A-Za-z0-9_]{1,80}$")) reason = "http" + (int)response.StatusCode;
-                throw new YouTubeChatApiException((int)response.StatusCode, reason);
+                string detail = null;
+                foreach (var item in json["error"]?["details"] as JArray ?? new JArray())
+                {
+                    var candidate = (string)item["reason"];
+                    if (Regex.IsMatch(candidate ?? "", "^[A-Z][A-Z0-9_]{1,79}$")) { detail = candidate; break; }
+                }
+                throw new YouTubeChatApiException((int)response.StatusCode, reason, detail);
             }
             return json;
         }

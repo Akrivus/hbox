@@ -58,6 +58,7 @@ public class ServerSource : MonoBehaviour
         BeatExportRuntime.RegisterRoutes(Path.Combine(Application.persistentDataPath, "beats"));
         if (GetComponent<YouTubeChatIntake>() == null) gameObject.AddComponent<YouTubeChatIntake>();
         AddApiRoute("GET", "/api/youtube/chat", () => Task.FromResult(YouTubeChatIntake.Snapshot));
+        AddApiRoute("GET", "/api/discord/reactions", () => Task.FromResult(DiscordLiveReactionRuntime.Snapshot));
 
         AddRoute("GET", "/", context => ProcessFileRequest(context, "index.html"));
         AddApiRoute("GET", "/api/health", GetHealthAsync);
