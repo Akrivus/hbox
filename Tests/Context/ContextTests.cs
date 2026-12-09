@@ -70,11 +70,30 @@ static class Tests
         }
         Check(template.Output == null && template.Text == "source literal {1}\nprivate-context", "parent resolver unchanged");
         var fallback = new PromptResolver(context, "MissingPolymarketPrompt");
-        await fallback.ResolveOrDefault("{0}\n{1}", "literal {1}", "date");
-        Check(fallback.Resolved && fallback.Text == "literal {1}\ndate", "missing source prompt uses single-pass fallback");
-        await template.ResolveOrDefault("unused fallback", "vault override", "date");
-        Check(template.Text == "vault override\ndate", "existing Vault prompt overrides fallback");
+        try { await fallback.Resolve(); Check(false, "missing source prompt must fail"); }
+        catch (Exception) { Check(!fallback.Resolved, "Missing source prompt never uses embedded fallback content"); }
+        await template.Resolve("vault override", "date");
+        Check(template.Text == "vault override\ndate", "Vault prompt remains authoritative");
+        var sharedFolder = Path.Combine(PromptResolver.BasePath, "WWW", "Prompts", "Audit");
+        Directory.CreateDirectory(sharedFolder);
+        File.WriteAllText(Path.Combine(sharedFolder, "Required.md"), "Shared {0}; fixed {1}");
+        Check(VaultPromptTemplate.Read(context.Key, "Audit/Required", "literal {1}", "value") == "Shared literal {1}; fixed value",
+            "Shared vault templates substitute once without interpreting source placeholders");
+        var localFolder = Path.Combine(PromptResolver.BasePath, context.Key, "Prompts", "Audit");
+        Directory.CreateDirectory(localFolder);
+        File.WriteAllText(Path.Combine(localFolder, "Required.md"), "Show-specific {0}");
+        Check(VaultPromptTemplate.Read(context.Key, "Audit/Required", "override") == "Show-specific override", "Show template overrides shared vault template");
+        File.WriteAllText(Path.Combine(localFolder, "Required.md"), "\n ");
+        try { VaultPromptTemplate.Read(context.Key, "Audit/Required"); Check(false, "blank show prompt must fail"); }
+        catch (InvalidDataException) { }
+        try { VaultPromptTemplate.Read(context.Key, "Audit/Absent"); Check(false, "missing template must fail"); }
+        catch (FileNotFoundException) { }
+        try { await new PromptResolver(context, "Audit", "Required").Resolve(); Check(false, "blank required resolver prompt must fail"); }
+        catch (InvalidDataException) { }
         context.ActorsSearch.List.AddRange(new[] { new Actor { Name = "Home" }, new Actor { Name = "Away" } });
+        var rosterPromptFolder = Path.Combine(PromptResolver.BasePath, context.Key, "Prompts", "Soccer Mode");
+        Directory.CreateDirectory(rosterPromptFolder);
+        File.Copy("Vault/polbots/Prompts/Soccer Mode/Roster Context.md", Path.Combine(rosterPromptFolder, "Roster Context.md"));
         var chat = new Chat { ManagerContext = context, Context = "UNIQUE_SCENE_CONTEXT", Topic = "scenario", Idea = new Idea { Prompt = "UNIQUE_STORY" } };
         await new SoccerRosterGeneration().Generate(null, chat);
         Check(chat.Context.Split("UNIQUE_SCENE_CONTEXT").Length - 1 == 1, "soccer scene context occurs once");

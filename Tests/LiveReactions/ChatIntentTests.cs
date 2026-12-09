@@ -62,6 +62,48 @@ public static class ChatIntentTests
         shared.BeginSceneAttempt(DateTimeOffset.UtcNow.AddMinutes(-10), 180);
         runtime.Tick(cfg, CancellationToken.None, () => true, (m,t) => { pitchCalls++; return Task.FromResult(false); });
         Check(!shared.Contains(failedScene) && !shared.SceneReviewReady(DateTimeOffset.UtcNow), "Unavailable scene review retains input with a durable retry budget");
-        Console.WriteLine($"PASS: {checks} intent separation, skipped-response recovery, named attribution and Discord scene routing checks.");
+        var previousBase = PromptResolver.BasePath;
+        PromptResolver.BasePath = Path.Combine(root, "prompt-vault");
+        manager.LiveReactions.Forget(manager.NowPlaying);
+        try
+        {
+            calls = 0;
+            LLM.Complete = () => { calls++; return Task.FromResult("NONE"); };
+            var requiredMessage = Message("required-prompt", "hello");
+            async Task<AudienceLiveReactions> Attempt(string name)
+            {
+                var result = new AudienceLiveReactions(Path.Combine(root, "required-" + name + ".json"));
+                await result.ProcessAsync(new[] { requiredMessage }, "discord", quick.scope, quick.conversationId, options, CancellationToken.None);
+                return result;
+            }
+            var absent = await Attempt("absent");
+            Check(calls == 0 && absent.Status.Contains("Missing required live reaction prompt") && absent.ReservedCount == 0,
+                "Missing vault prompt never invokes model or consumes the viewer message");
+            var promptFolder = Path.Combine(PromptResolver.BasePath, "polbots", "Prompts", "Live Reactions");
+            Directory.CreateDirectory(promptFolder);
+            var dialoguePath = Path.Combine(promptFolder, "Dialogue Generation.md");
+            var retryPath = Path.Combine(promptFolder, "Acknowledgement Retry.md");
+            File.WriteAllText(dialoguePath, "  \n");
+            var blank = await Attempt("blank");
+            Check(calls == 0 && blank.Status.Contains("Empty required live reaction prompt"), "Blank vault prompt never reaches model");
+            File.WriteAllText(dialoguePath, "External main prompt");
+            var retryAbsent = await Attempt("retry-absent");
+            Check(calls == 1 && retryAbsent.Status.Contains("Acknowledgement Retry") && retryAbsent.ReservedCount == 0,
+                "Missing retry prompt leaves a model NONE eligible rather than consuming it");
+            File.WriteAllText(retryPath, "\n");
+            var retryBlank = await Attempt("retry-blank");
+            Check(calls == 2 && retryBlank.Status.Contains("Empty required live reaction prompt"), "Blank retry prompt also fails closed");
+            File.WriteAllText(retryPath, "External retry prompt");
+            LLM.Complete = () => { calls++; return Task.FromResult(PromptResolver.Template == "External retry prompt" ? "France: Hello." : "NONE"); };
+            await Attempt("loaded");
+            Check(calls == 4 && PromptResolver.Template == "External retry prompt", "Both reaction attempts load their actual vault file content");
+            manager.LiveReactions.Forget(manager.NowPlaying);
+            File.WriteAllText(dialoguePath, "Edited external main prompt");
+            LLM.Complete = () => Task.FromResult(PromptResolver.Template == "Edited external main prompt" ? "France: Updated." : "NONE");
+            await Attempt("edited");
+            Check(PromptResolver.Template == "Edited external main prompt", "Prompt edits are picked up on the next attempt without rebuilding");
+        }
+        finally { PromptResolver.BasePath = previousBase; manager.LiveReactions.Forget(manager.NowPlaying); }
+        Console.WriteLine($"PASS: {checks} intent separation, required vault prompts, skipped-response recovery, named attribution and Discord scene routing checks.");
     }
 }

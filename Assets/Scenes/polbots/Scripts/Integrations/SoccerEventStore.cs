@@ -26,7 +26,7 @@ public sealed class SoccerScheduledMatch
 
     public string BuildPrompt() =>
         $"Mode: Soccer\nHome: {Home}\nAway: {Away}\nSoccerEventId: {Id}\n" +
-        $"ScheduledAt: {ScheduledAt:O}\nA scheduled match between {Home} and {Away}.\n{Premise}";
+        $"ScheduledAt: {ScheduledAt:O}\n" + VaultPromptTemplate.Read("polbots", "Soccer Mode/Scheduled Match", Home, Away, Premise);
 }
 
 public sealed class SoccerMatchReport
@@ -182,8 +182,7 @@ public sealed class SoccerEventStore
             "Recent recorded matches and winners:\n" + (history.Count == 0 ? "No completed series matches yet." :
                 string.Join("\n", history.Take(8).Select(report =>
                     $"{report.Home} {report.HomeScore}-{report.AwayScore} {report.Away}; " +
-                    (report.HomeScore == report.AwayScore ? "draw" : "winner: " + (report.HomeScore > report.AwayScore ? report.Home : report.Away))))) +
-            "\nThe participants change between fixtures. Remember actual winners and defeats, and connect today's argument to that history. Do not invent past results.";
+                    (report.HomeScore == report.AwayScore ? "draw" : "winner: " + (report.HomeScore > report.AwayScore ? report.Home : report.Away)))));
         state.Pending = new SoccerScheduledMatch { Id = config.Id + "-match-" + (++state.Sequence), SeriesId = config.Id,
             Home = selected[0], Away = selected[1], ScheduledAt = state.NextAt, Premise = context };
         state.Pending.Validate();

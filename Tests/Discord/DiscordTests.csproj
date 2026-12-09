@@ -8,6 +8,7 @@
     <NoWarn>SYSLIB0014;CS0649;CS0067</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../Assets/Core/Integrations/Vault/VaultPromptTemplate.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordParticipationPolicy.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordReactionVotes.cs" />
     <Compile Include="../../Assets/Core/Integrations/DiscordRestThrottle.cs" />

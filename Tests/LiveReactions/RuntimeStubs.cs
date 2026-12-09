@@ -61,8 +61,11 @@ public static class DeploymentDrain
 public sealed class PromptResolver
 {
     public static object[] Arguments; public static string Template;
-    public PromptResolver(ChatManagerContext context, params string[] parts) { }
-    public Task ResolveOrDefault(string fallback, params object[] arguments) { Arguments = arguments; Template = fallback; return Task.CompletedTask; }
+    public static string BasePath = "Vault";
+    public string Part, Path, Text;
+    public PromptResolver(ChatManagerContext context, params string[] parts) {
+        Part = string.Join("/", parts); Path = System.IO.Path.Combine(BasePath, context.Key, "Prompts", Part + ".md"); }
+    public Task Resolve(params object[] arguments) { Arguments = arguments; Template = System.IO.File.ReadAllText(Path); Text = Template; return Task.CompletedTask; }
 }
 public static class LLM
 {

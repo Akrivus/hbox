@@ -33,7 +33,7 @@ public sealed class SoccerRosterGeneration : MonoBehaviour, ISubGenerator
         var roster = new SoccerPreparedRoster { Home = home.Name, Away = away.Name, Names = names, Story = chat.Idea?.Prompt };
         chat.GeneratedData ??= new Dictionary<string, string>();
         chat.GeneratedData[SoccerPreparedRoster.Key] = JsonConvert.SerializeObject(roster);
-        chat.Context += "\n\n" + roster.RosterContext;
+        chat.Context += "\n\n" + VaultPromptTemplate.Read(chat.ManagerContext.Key, "Soccer Mode/Roster Context", roster.RosterContext);
         return chat;
     }
 }
@@ -51,8 +51,7 @@ public sealed class SoccerPreparedRoster
 
     [JsonIgnore]
     public string RosterContext => $"On-field roster for {Home}: {string.Join(", ", Names[0])}\n" +
-        $"On-field roster for {Away}: {string.Join(", ", Names[1])}\n" +
-        "Roster figures are silent on-field players, never dialogue speakers. Only the listed personified countries/institutions speak and react to these figures. Historical and contemporary teammates are intentional. React to actual match events; do not invent player actions.";
+        $"On-field roster for {Away}: {string.Join(", ", Names[1])}";
 
     public static SoccerPreparedRoster Read(Chat chat)
     {

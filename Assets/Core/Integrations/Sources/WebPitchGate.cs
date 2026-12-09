@@ -579,7 +579,7 @@ public static class PitchToIdeaConverter
         body.AppendLine(string.IsNullOrWhiteSpace(source?.threadContext) ? "(No mined thread context.)" : source.threadContext);
         body.AppendLine();
         body.AppendLine("GENERATION NOTES:");
-        body.AppendLine(source?.GenerationNotes);
+        body.AppendLine(source?.GetGenerationNotes(string.IsNullOrWhiteSpace(candidate.channelKey) ? "WWW" : candidate.channelKey));
 
         // Source identities contain ':'; keep those in the pitch record, not in Windows replay filenames.
         return new Idea(body.ToString(), source?.author ?? "reddit", source?.IdeaSource ?? "web", ReplaySlug(candidate.id))

@@ -12,7 +12,7 @@ public class PromptResolver
     public static string BasePromptPath = "Prompts";
     public static string BaseInputPath = "Inputs";
     public static string BaseOutputPath = "Outputs";
-    public static string BasePath = "Vault";
+    public static string BasePath { get => VaultPromptTemplate.BasePath; set => VaultPromptTemplate.BasePath = value; }
 
     public bool IsBlank => Resolved && string.IsNullOrEmpty(Text);
 
@@ -90,19 +90,10 @@ public class PromptResolver
             return this;
         }
         var template = await File.ReadAllTextAsync(Path);
+        if (!nullable && string.IsNullOrWhiteSpace(template))
+            throw new InvalidDataException($"Required prompt '{Path}' is blank.");
         // Substitute only template placeholders, not placeholder-like text inside supplied context.
         Text = Regex.Replace(template, @"\{(\d+)\}", match =>
-            int.TryParse(match.Groups[1].Value, out var index) && index < args.Length && args[index] != null
-                ? args[index].ToString() : match.Value);
-        Resolved = true;
-        return this;
-    }
-
-    public async Task<PromptResolver> ResolveOrDefault(string fallback, params object[] args)
-    {
-        if (File.Exists(Path) || fallback == null)
-            return await Resolve(args);
-        Text = Regex.Replace(fallback, @"\{(\d+)\}", match =>
             int.TryParse(match.Groups[1].Value, out var index) && index < args.Length && args[index] != null
                 ? args[index].ToString() : match.Value);
         Resolved = true;

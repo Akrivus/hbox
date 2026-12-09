@@ -6,6 +6,7 @@
     <OutputPath>../../Temp/SoccerTests/bin/</OutputPath>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../Assets/Core/Integrations/Vault/VaultPromptTemplate.cs" />
     <Compile Include="../../Assets/Scenes/polbots/Scripts/Integrations/SoccerRosterService.cs" />
     <Compile Include="../../Assets/Scenes/polbots/Scripts/Integrations/SoccerEventStore.cs" />
     <Compile Include="../../Assets/Scenes/polbots/Scripts/Integrations/SoccerModeMetadata.cs" />

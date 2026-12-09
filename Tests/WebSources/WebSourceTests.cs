@@ -12,6 +12,7 @@ static class Tests
     static async Task Main(string[] args)
     {
         var root = Directory.GetCurrentDirectory();
+        VaultPromptTemplate.BasePath = Path.Combine(root, "Vault");
         var sandbox = Path.Combine(root, "Temp", "WebSourceTests", "runs", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(sandbox);
         Directory.SetCurrentDirectory(sandbox);

@@ -113,7 +113,7 @@ public abstract class WebSource : MonoBehaviour, IWebSource
                     source.logoUrl = settings.LogoUrl ?? SourceBrand.Logo(SourceKey);
                     source.brandColor = settings.BrandColor ?? SourceBrand.Color(SourceKey);
                     var topic = source.title + "\n\n" + source.selftext + "\n\n" + source.threadContext;
-                    if (source.market != null) topic += "\n\n" + source.Summary() + "\n\n" + source.GenerationNotes;
+                    if (source.market != null) topic += "\n\n" + source.Summary() + "\n\n" + source.GetGenerationNotes(generator.ManagerContext.Key);
                     if (settings.EnablePitchGate)
                     {
                         var candidate = await pitchCandidateService.GenerateAsync(source, topic,

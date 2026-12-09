@@ -83,28 +83,8 @@ public sealed class SoccerIdeaComposer
 
     private string ReadTemplate(string templateName, params (string token, string value)[] replacements)
     {
-        var resolver = new PromptResolver(generator.ManagerContext, "Soccer Mode", "Idea Seeds", templateName);
-        var text = System.IO.File.Exists(resolver.Path) ? System.IO.File.ReadAllText(resolver.Path) : GetFallbackTemplate(templateName);
-
-        foreach (var (token, value) in replacements)
-            text = text.Replace(token, value ?? string.Empty);
-
-        return text;
+        return VaultPromptTemplate.Read(generator.ManagerContext.Key, "Soccer Mode/Idea Seeds/" + templateName,
+            replacements.Select(replacement => (object)replacement.value).ToArray());
     }
 
-    private static string GetFallbackTemplate(string templateName)
-    {
-        return templateName switch
-        {
-            "Pregame" =>
-                "Pregame scene in polbots.\n\nMatchId: {0}\nHome: {1}\nAway: {2}\n\nGenerate a full-scene Idea about pregame nerves, alliance gossip, betting chatter, legitimacy concerns, and bureaucratic sports-pageantry before kickoff.",
-            "Postgame" =>
-                "Postgame fallout scene in polbots.\n\nMatchId: {0}\nTeams: {1} vs {2}\nScore: {3}\n\n{4}\n\nRecent residue:\n- {5}\n\nGenerate a full-scene Idea about postgame hearings, rivalry fallout, legitimacy disputes, sanctions, bets coming due, or bureaucratic spin after the match.",
-            "Integrity Hearing" =>
-                "Integrity hearing scene in polbots.\n\nMatchId: {0}\nTeams: {1} vs {2}\nScore: {3}\nTrigger residue:\n- {4}\n\nGenerate a full-scene Idea about UN complaints, Five Eyes officiating review, referee legitimacy arguments, and sanction threats after a controversial match.",
-            "Rivalry Fallout" =>
-                "Rivalry fallout scene in polbots.\n\nMatchId: {0}\nTeams: {1} vs {2}\nScore: {3}\n\nGenerate a full-scene Idea about how this result reopens old grievances, humiliations, and alliance tensions well beyond the sport itself.",
-            _ => string.Empty
-        };
-    }
 }

@@ -5,6 +5,7 @@
     <OutputPath>../../Temp/ContextTests/bin/</OutputPath>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../Assets/Core/Integrations/Vault/VaultPromptTemplate.cs" />
     <Compile Include="../../Assets/Core/Integrations/Vault/PromptResolver.cs" Link="PromptResolver.cs" />
     <Compile Include="../../Assets/Scenes/polbots/Scripts/Integrations/SoccerRosterGeneration.cs" Link="SoccerRosterGeneration.cs" />
     <Reference Include="Newtonsoft.Json"><HintPath>$(NewtonsoftPath)</HintPath></Reference>

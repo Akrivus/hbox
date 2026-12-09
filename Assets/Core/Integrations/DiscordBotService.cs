@@ -1007,7 +1007,7 @@ public partial class DiscordBotService : MonoBehaviour, IConfigurable<DiscordCon
             }
             var reports = EpisodeReportArchive.RecapText(window);
             var instructions = await File.ReadAllTextAsync(DiscordRecapService.PromptPath);
-            instructions += "\nThe source below is local completed-episode reports, not character memory embeds. Use the cast emoji legend. Replays are repeated airings, not new story events. Only describe supplied coverage.";
+            instructions = VaultPromptTemplate.Read("polbots", "Recap/Report Context", instructions);
             var input = DiscordRecapService.BuildInput(reports, since, requestedAt,
                 string.IsNullOrWhiteSpace(option) ? previous?.Bulletin : null);
             if (!recapService.TryBeginRequest(key, requestedAt, dailyLimit, recapCooldownSeconds, out rejection) ||

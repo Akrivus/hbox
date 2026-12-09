@@ -135,3 +135,7 @@ google-credentials.json
 !/Tests/Auditions/AuditionTests.csproj
 /Tests/Auditions/obj/
 !/Tests/TTS/TtsTests.csproj
+
+# Standalone live reaction regression harness
+!/Tests/LiveReactions/LiveReactionTests.csproj
+/Tests/LiveReactions/obj/
