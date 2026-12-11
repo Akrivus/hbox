@@ -232,6 +232,13 @@ try {
     Write-DeploymentEvent 'process-started' @{ processId = $launched.Id }
     Wait-Healthy $launched
     Write-Host "Deployment healthy. Previous build: $backup"
+    # Cleanup failure must never roll back an already healthy production player.
+    # Keep this deployment's backup regardless of folder timestamps.
+    try {
+        & (Join-Path $PSScriptRoot 'Clear-HboxPreviousBuilds.ps1') -ProductionPath $ProductionPath -KeepBackup $backup
+    } catch {
+        Write-Warning "Deployment is healthy, but old-build cleanup failed: $($_.Exception.Message)"
+    }
 } catch {
     $failure = $_
     if ($newMoved) {

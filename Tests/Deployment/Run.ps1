@@ -27,6 +27,7 @@ function Complete([string]$package, [bool]$bootstrap = $false, [int]$drainSecond
 function Production-Process { @(Get-Process -Name HBOX -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $live 'HBOX.exe') }) }
 try {
     & (Join-Path $PSScriptRoot 'StartupTests.ps1')
+    & (Join-Path $PSScriptRoot 'CleanupTests.ps1')
     dotnet run --project Tests/Deployment/DeploymentTests.csproj
     if ($LASTEXITCODE -ne 0) { throw 'Drain tests failed.' }
     dotnet build Tests/Deployment/FakeHbox.csproj --nologo
@@ -83,6 +84,9 @@ try {
     Assert (Test-Path -LiteralPath (Join-Path $live 'empty-root') -PathType Container) 'new empty build directories survive activation'
     $staleQuit = @(Get-ChildItem -LiteralPath (Join-Path $fixture 'HBOX_deploy') -Directory -Filter 'previous-*' | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '.hbox-deploy-request.json') })
     Assert ($staleQuit.Count -eq 0) 'retained rollback builds contain no stale quit requests'
+    $backups = @(Get-ChildItem -LiteralPath (Join-Path $fixture 'HBOX_deploy') -Directory -Filter 'previous-*')
+    Assert ($backups.Count -eq 1) 'successful deployment retains exactly one rollback build'
+    Assert (!(Test-Path -LiteralPath (Join-Path $package 'build'))) 'successful activation leaves no incoming build payload'
 
     . (Join-Path $PSScriptRoot 'RemoteClientTests.ps1')
     Test-RemoteClient $root $source $fixture $live
@@ -110,6 +114,7 @@ try {
     Remove-Item -LiteralPath (Join-Path $source 'Vault')
 
     Set-Content -LiteralPath (Join-Path $source 'HBOX_Data\bad-health') -Value 'fail'
+    $backupsBeforeFailure = @(Get-ChildItem -LiteralPath (Join-Path $fixture 'HBOX_deploy') -Directory -Filter 'previous-*' | ForEach-Object FullName)
     $package = Stage
     $rejected = $false
     try { Complete $package } catch { $rejected = $_ -match 'did not become healthy' }
@@ -117,6 +122,8 @@ try {
     Assert (!(Test-Path -LiteralPath (Join-Path $live 'HBOX_Data\bad-health'))) 'rollback restores previous build'
     Assert ((Get-Content -LiteralPath (Join-Path $live 'Vault\keep.txt')) -eq 'persistent') 'rollback restores persistent data'
     Assert ((Production-Process).Count -eq 1) 'rollback restarts healthy production'
+    Assert (@($backupsBeforeFailure | Where-Object { !(Test-Path -LiteralPath $_) }).Count -eq 0) 'failed activation preserves existing rollback builds'
+    Assert (Test-Path -LiteralPath (Join-Path $package 'build\HBOX_Data\bad-health')) 'failed activation preserves incoming payload for inspection'
     Write-Host 'All deployment integration checks passed. Fixture retained for inspection:' $fixture
 } finally {
     # Only fixture processes, never the real production path.

@@ -136,7 +136,7 @@ public partial class SoccerGameSource : MonoBehaviour, IConfigurable<SoccerConfi
     private SoccerAnnouncerService announcerService;
     private ChatManagerContext boundContext;
     private bool eventsBound;
-    private bool configRegistered;
+    private ConfigManager registeredConfigManager;
     private bool emissionEventsRegistered;
     private bool announcerEmitBound;
     private bool gameOnStartTriggered;
@@ -146,17 +146,22 @@ public partial class SoccerGameSource : MonoBehaviour, IConfigurable<SoccerConfi
 
     public void Configure(SoccerConfigs config)
     {
+        UnbindContextEvents();
+        var context = GetComponentInParent<ChatManagerContext>(true);
+        if (context == null || context.Dead)
+        {
+            UnregisterRuntimeConfig();
+            isConfigured = false;
+            return;
+        }
+
         maxVolume = config.MaxVolume;
         lines = config.Lines;
         this.config = config;
         interruptService?.Configure(config);
         announcerService?.Configure(config, announcerAudio);
 
-        UnbindContextEvents();
-
-        boundContext = GetComponentInParent<ChatManagerContext>() ?? ChatManagerContext.Current;
-        if (boundContext == null)
-            return;
+        boundContext = context;
 
         try
         {
@@ -298,6 +303,7 @@ public partial class SoccerGameSource : MonoBehaviour, IConfigurable<SoccerConfi
 
     private void OnDestroy()
     {
+        UnregisterRuntimeConfig();
         EmergencyTeardown();
         StopAllCoroutines();
         SceneManager.sceneLoaded -= OnSceneLoaded;
@@ -322,6 +328,9 @@ public partial class SoccerGameSource : MonoBehaviour, IConfigurable<SoccerConfi
     {
         if (Instance == this)
             EmergencyTeardown();
+        UnregisterRuntimeConfig();
+        UnbindContextEvents();
+        isConfigured = false;
     }
 
     private void Update()
@@ -403,14 +412,23 @@ public partial class SoccerGameSource : MonoBehaviour, IConfigurable<SoccerConfi
 
     private void TryRegisterRuntimeBindings()
     {
-        if (!configRegistered)
+        var context = GetComponentInParent<ChatManagerContext>(true);
+        if (context == null || context.Dead)
         {
-            var context = GetComponentInParent<ChatManagerContext>() ?? ChatManagerContext.Current;
-            if (context?.ConfigManager != null)
+            UnregisterRuntimeConfig();
+            UnbindContextEvents();
+            isConfigured = false;
+            return;
+        }
+        if (registeredConfigManager != context.ConfigManager)
+        {
+            UnregisterRuntimeConfig();
+            if (context.ConfigManager != null)
             {
                 boundContext = context;
-                context.ConfigManager.RegisterConfig(typeof(SoccerConfigs), "soccer", cfg => Configure((SoccerConfigs)cfg));
-                configRegistered = true;
+                registeredConfigManager = context.ConfigManager;
+                try { registeredConfigManager.RegisterConfig(typeof(SoccerConfigs), "soccer", HandleSoccerConfig, this); }
+                catch { UnregisterRuntimeConfig(); throw; }
             }
         }
 
@@ -427,6 +445,14 @@ public partial class SoccerGameSource : MonoBehaviour, IConfigurable<SoccerConfi
         }
 
         QueueGameOnStartIfNeeded();
+    }
+
+    private void HandleSoccerConfig(object value) => Configure((SoccerConfigs)value);
+
+    private void UnregisterRuntimeConfig()
+    {
+        if (registeredConfigManager != null) registeredConfigManager.UnregisterConfig("soccer", HandleSoccerConfig);
+        registeredConfigManager = null;
     }
 
     private void TriggerGame(Chat chat)
@@ -530,11 +556,11 @@ public partial class SoccerGameSource : MonoBehaviour, IConfigurable<SoccerConfi
 
     private void UnbindContextEvents()
     {
-        if (!eventsBound || boundContext == null)
-            return;
-
-        boundContext.AfterIntermission -= TriggerGame;
-        boundContext.OnChatQueueEmpty -= BreakTheSilence;
+        if (eventsBound && boundContext != null)
+        {
+            boundContext.AfterIntermission -= TriggerGame;
+            boundContext.OnChatQueueEmpty -= BreakTheSilence;
+        }
         eventsBound = false;
         boundContext = null;
     }

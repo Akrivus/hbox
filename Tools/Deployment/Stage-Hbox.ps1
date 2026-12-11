@@ -66,7 +66,7 @@ foreach ($group in ($upload | Group-Object { Split-Path $_.path -Parent })) {
     & robocopy $sourceDir $targetDir @names /Z /R:2 /W:3 /XJ /NP /IS /IT "/IPG:$InterPacketGapMs" | Out-Host
     if ($LASTEXITCODE -lt 0 -or $LASTEXITCODE -ge 8) { throw "Transfer failed (robocopy $LASTEXITCODE). Production was not changed." }
 }
-foreach ($script in @('Complete-HboxDeployment.ps1','Deploy.cmd','Invoke-HboxDeployment.ps1','Prepare-HboxRelease.ps1','ReleaseFiles.ps1')) {
+foreach ($script in @('Complete-HboxDeployment.ps1','Deploy.cmd','Invoke-HboxDeployment.ps1','Prepare-HboxRelease.ps1','ReleaseFiles.ps1','Clear-HboxPreviousBuilds.ps1')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination $package
 }
 $summary | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $package 'transfer-summary.json') -Encoding UTF8
